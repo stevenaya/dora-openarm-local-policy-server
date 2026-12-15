@@ -1,4 +1,4 @@
-"""A stand-in model that speaks protocol 3 and holds the current pose.
+"""A stand-in model that speaks protocol 3 and holds (or drifts from) the current pose.
 
 It lets the policy node and everything downstream of it run without a real
 model, and it checks every request strictly so a malformed one fails loudly.
@@ -57,6 +57,7 @@ class FakeModel:
         origin_lag=0.0,
         latency_ms=0.0,
         reply_dt=False,
+        drift=0.0,
         name="fake-hold",
     ):
         """Configure what the card declares and how slowly the model answers."""
@@ -64,6 +65,9 @@ class FakeModel:
         self.prior, self.timestamp = bool(prior), bool(timestamp)
         self.origin_lag, self.latency_ms = float(origin_lag), float(latency_ms)
         self.reply_dt, self.name = bool(reply_dt), name
+        self.drift = float(
+            drift
+        )  # added to every joint per row, to make motion visible
         self.requests, self.resets = [], 0
         self._path = self._mapping = None
 
@@ -156,17 +160,16 @@ class FakeModel:
             self.resets += 1
         self.requests.append(request)
 
-        actions = np.repeat(
-            position[-1][None, :].astype(np.float32), self.horizon, axis=0
-        )
+        steps = np.arange(self.horizon, dtype=np.float32)[:, None] * self.drift
+        actions = position[-1][None, :].astype(np.float32) + steps
         prior = request.get("prior")
         if prior is not None:
             rows = np.asarray(prior["actions"], dtype=np.float32)
             keep = min(int(prior["frozen"]), len(rows), self.horizon)
             if keep:
-                # Freeze the prefix like an RTC model, then hold its last pose.
+                # Freeze the prefix like an RTC model, then continue from its last pose.
                 actions[:keep] = rows[:keep]
-                actions[keep:] = rows[keep - 1]
+                actions[keep:] = rows[keep - 1] + steps[1 : self.horizon - keep + 1]
         if self.latency_ms:
             time.sleep(self.latency_ms / 1e3)
         reply = {
@@ -248,6 +251,9 @@ def main():
     parser.add_argument("--origin-lag", type=float, default=0.0)
     parser.add_argument("--latency-ms", type=float, default=0.0)
     parser.add_argument(
+        "--drift", type=float, default=0.0, help="radians added per row"
+    )
+    parser.add_argument(
         "--reply-dt",
         action="store_true",
         help="reply with dt_ns instead of declaring hz",
@@ -262,6 +268,7 @@ def main():
             timestamp=args.timestamp,
             origin_lag=args.origin_lag,
             latency_ms=args.latency_ms,
+            drift=args.drift,
             reply_dt=args.reply_dt,
         ),
     )

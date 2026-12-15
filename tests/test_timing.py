@@ -39,10 +39,9 @@ def test_timeline_resamples_only_covered_rows_and_stitches_plans():
     assert rows.shape == (4, 2)  # 1010, 1040, 1070, 1100; nothing past the end
     assert rows[:, 0] == pytest.approx([2.5, 10.0, 17.5, 25.0])
     assert line.sample(1010 * MS, 30 * MS, max_rows=2).shape == (2, 2)
-    assert (
-        line.sample(999 * MS, 30 * MS) is None
-        and line.sample(1101 * MS, 30 * MS) is None
-    )
+    assert line.sample(1101 * MS, 30 * MS) is None
+    early = line.sample(990 * MS, 30 * MS)  # before the first plan the pose was held
+    assert early[:, 0] == pytest.approx([0.0, 5.0, 12.5, 20.0])
     # A plan adopted at 1050 replaces the old rows from there on, keeps the ones before.
     line.adopt(
         {

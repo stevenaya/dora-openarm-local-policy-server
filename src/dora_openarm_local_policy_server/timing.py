@@ -80,9 +80,11 @@ class Timeline:
     def sample(self, start_ns, interval_ns, max_rows=None):
         """Resample from ``start_ns`` every ``interval_ns``; only rows the trajectory covers.
 
-        Returns None when ``start_ns`` lies outside the known trajectory.
+        Before the first plan the arms were holding still, so times earlier than
+        the first row read as that row. Returns None when ``start_ns`` lies
+        after the last planned row.
         """
-        if self.empty or start_ns < self.times[0] or start_ns > self.times[-1]:
+        if self.empty or start_ns > self.times[-1]:
             return None
         rows = int((self.times[-1] - start_ns) // interval_ns) + 1
         if max_rows is not None:

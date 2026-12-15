@@ -230,7 +230,7 @@ class Session:
                 if sampled is None:
                     restart, restart_reason = (
                         True,
-                        "row 0 lies outside the known trajectory",
+                        "row 0 lies after the known trajectory",
                     )
                 else:
                     prior, based_on = sampled.tolist(), self.timeline.chunk_id
