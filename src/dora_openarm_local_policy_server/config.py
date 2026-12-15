@@ -16,7 +16,10 @@ ENV_VAR = "POLICY_NODE"
 class Config(BaseModel):
     """Everything the policy node can be told from outside."""
 
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    # strict: "10" is not a number and "yes" is not a boolean.
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, allow_inf_nan=False
+    )
 
     socket: str
     start_timeout_sec: float = Field(600.0, gt=0)

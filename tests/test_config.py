@@ -34,6 +34,8 @@ def test_defaults_and_values():
         {},  # socket is required
         {"socket": "s", "infer-hz": 10},  # wrong key name
         {"socket": "s", "infer_hz": "fast"},  # wrong type
+        {"socket": "s", "infer_hz": "10"},  # a number written as text
+        {"socket": "s", "action_window_start": 1.5},
         {"socket": "s", "infer_hz": 0},
         {"socket": "s", "takeover_mode": "later"},
         {"socket": "s", "inference_mode": "stop-and-go", "action_window_start": 2},
