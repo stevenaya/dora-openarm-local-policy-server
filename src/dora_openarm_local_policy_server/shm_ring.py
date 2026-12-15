@@ -26,9 +26,11 @@ class ShmRingCapacityError(RuntimeError):
 
 @dataclass(frozen=True)
 class ShmWriteResult:
-    """Descriptor for one observation copied into a ring slot."""
+    """One observation copied into a ring slot, described for the wire."""
 
-    descriptor: dict
+    store: dict  # where the bytes are: the ring file and this observation's slot
+    fields: list  # one entry per array: name, dtype, shape, offset within the slot
+    prompt: str | None
     resource: tuple[str, str, int]
     bytes_written: int
 
@@ -147,7 +149,7 @@ class SharedMemoryRingWriter:
         raise RuntimeError("No free shared-memory policy ring slot")
 
     def write(self, observation, metadata, protected_resources=()):
-        """Copy one observation into a slot and return its wire descriptor."""
+        """Copy one observation into a slot and return its wire description."""
         arrays, prompt = _observation_arrays(observation, metadata)
         layout = {}
         payload_size = 0
@@ -155,10 +157,10 @@ class SharedMemoryRingWriter:
             array = np.asarray(array)
             offset = _align(payload_size)
             layout[name] = {
-                "offset": offset,
-                "shape": list(array.shape),
+                "name": name,
                 "dtype": array.dtype.str,
-                "nbytes": int(array.nbytes),
+                "shape": list(array.shape),
+                "offset": offset,
             }
             payload_size = offset + array.nbytes
 
@@ -184,7 +186,7 @@ class SharedMemoryRingWriter:
             np.copyto(target, source, casting="no")
 
         self.sequence += 1
-        descriptor = {
+        store = {
             "path": self.path,
             "ring_size": self.ring_size,
             "slot_count": self.slot_count,
@@ -192,11 +194,11 @@ class SharedMemoryRingWriter:
             "slot": slot,
             "sequence": self.sequence,
             "payload_size": payload_size,
-            "fields": layout,
-            "task_prompt": prompt,
         }
         return ShmWriteResult(
-            descriptor=descriptor,
+            store=store,
+            fields=list(layout.values()),
+            prompt=prompt,
             resource=(SHM_RING_TRANSPORT, self.path, slot),
             bytes_written=payload_size,
         )

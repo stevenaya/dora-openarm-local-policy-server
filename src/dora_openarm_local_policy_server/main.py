@@ -14,14 +14,11 @@
 
 """Node to communicate with a local policy server."""
 
-import argparse
 import contextlib
 from dataclasses import dataclass
 import dora
 import json
 import logging
-import math
-import os
 import pyarrow as pa
 import socket
 import tempfile
@@ -32,7 +29,9 @@ from dora_openarm_local_policy_server.shm_ring import (
     SHM_RING_TRANSPORT,
     SharedMemoryRingWriter,
 )
-from dora_openarm_local_policy_server.session import Session, launch_options
+from dora_openarm_local_policy_server import config as node_config
+from dora_openarm_local_policy_server.protocol import check_reply, parse_handshake
+from dora_openarm_local_policy_server.session import Session
 from dora_openarm_local_policy_server.execution import (
     accept_execution_plan, fresh_observation, reset_execution, wait_for_execution,
 )
@@ -42,17 +41,12 @@ START_COMMANDS = {"start"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
 
 
-def _env_int(name, default):
-    value = os.getenv(name)
-    if value is None or value == "":
-        return default
-    return int(value)
-
-
 @dataclass
 class _PreparedRequest:
-    request: dict
-    request_json: str
+    metadata: dict
+    store: dict
+    fields: list
+    prompt: str | None
     event_ns: int
     ready_ns: int
     event_period_ms: float | None
@@ -119,13 +113,13 @@ def _prepare_request(
     prepare_start_ns = time.perf_counter_ns()
     result = shm_writer.write(event["value"], event["metadata"], protected_resources)
     resource, payload_bytes = result.resource, result.bytes_written
-    request = {"transport": SHM_RING_TRANSPORT, "shm": result.descriptor,
-               "metadata": event["metadata"]}
     ready_ns = time.perf_counter_ns()
 
     return _PreparedRequest(
-        request=request,
-        request_json="",
+        metadata=dict(event["metadata"]),
+        store=result.store,
+        fields=result.fields,
+        prompt=result.prompt,
         event_ns=event_ns,
         ready_ns=ready_ns,
         event_period_ms=event_period_ms,
@@ -142,39 +136,23 @@ def _prepare_request(
     )
 
 
-def _serialize_request(prepared, control):
+def _serialize_request(prepared, context):
     start_ns = time.perf_counter_ns()
-    prepared.reset = control.get("reset_reason") is not None
-    prepared.request.update(control)
-    prepared.request_json = json.dumps(prepared.request)
+    prepared.reset = context.reset
+    request_json = json.dumps(context.wire)
     prepared.json_request_ms = (time.perf_counter_ns() - start_ns) / 1e6
+    return request_json
 
 
 def _send_actions(node, actions):
     if not actions["positions"]:
         return False
-    metadata = dict(actions.get("metadata", {}))
-    metadata["interval"] = actions["interval"]
-    if "cutoff_hz" in actions:
-        metadata["cutoff_hz"] = actions["cutoff_hz"]
     node.send_output(
         "actions",
         pa.array(actions["positions"], type=pa.list_(pa.float32())),
-        metadata,
+        dict(actions["metadata"]),
     )
     return True
-
-
-
-
-def _validate_input_ack(prepared, actions):
-    """Match this response to its request; input release is a separate notification."""
-    expected = prepared.request["shm"]["sequence"]
-    actual = actions.get("input_sequence")
-    if actual != expected:
-        raise RuntimeError(
-            f"Policy server acknowledged input sequence {actual!r}, expected {expected}"
-        )
 
 
 def _print_local_timing(
@@ -192,6 +170,7 @@ def _print_local_timing(
     dropped_stale=False,
 ):
     timing = actions.get("timing") or {}
+    metadata = actions.get("metadata") or {}
     print(
         "[local-policy timing] "
         f"mode={mode} "
@@ -212,6 +191,7 @@ def _print_local_timing(
         f"send_output={(t_loop_done_ns - t_response_parsed_ns) / 1e6:.2f}ms "
         f"positions={len(actions.get('positions') or [])} "
         f"reset={prepared.reset} "
+        f"takeover={'timed' if 'takeover_timestamp_ns' in metadata else 'untimed'} "
         f"dropped_stale={int(dropped_stale)} "
         f"server_policy={_format_ms(timing.get('policy_ms'))} "
         f"server_ready={_format_ms(timing.get('response_ready_ms'))} "
@@ -250,22 +230,16 @@ def _connect_ready(sock, path, timeout, stopped):
         response = io.readline()
         if not response:
             raise ConnectionError("Policy server closed the readiness handshake")
-        reply = json.loads(response)
-        if reply.get("ready") is not True:
-            raise RuntimeError(
-                reply.get("error") or "Policy server did not acknowledge ready"
-            )
+        handshake = parse_handshake(json.loads(response))
         sock.settimeout(None)
-        yield io, reply
+        yield io, handshake
 
 
-def _main_dora(
-    sock, *, socket_path, shm_writer, infer_hz=10.0, **session_options
-):
-    timing_every = max(0, _env_int("LOCAL_POLICY_TIMING_EVERY", 20))
-    session = Session(**session_options)
+def _main_dora(sock, *, config, shm_writer):
     state = _new_prepare_state()
-    state["timing_every"] = timing_every
+    state["timing_every"] = config.loop_timing_log_every
+    stop_and_go = config.inference_mode == "stop-and-go"
+    session = None
 
     node = dora.Node()
     cond = threading.Condition()
@@ -278,10 +252,11 @@ def _main_dora(
         "active": False,
         "ready": False,
         "generation": 0,
-        "execution_plan": None,
+        "plan_events": [],
         "attempt_id": None,
         "waiting_chunk": None,
-        "stop_and_go": session.stop_and_go,
+        "stop_and_go": stop_and_go,
+        "gated": stop_and_go,
         "observation_after_ns": None,
     }
 
@@ -368,7 +343,7 @@ def _main_dora(
                 )
                 with cond:
                     if (shared["active"] and shared["generation"] == generation
-                            and fresh_observation(shared, prepared.request["metadata"])):
+                            and fresh_observation(shared, prepared.metadata)):
                         shared["latest"] = prepared
                         cond.notify()
         except BaseException as exc:
@@ -391,18 +366,27 @@ def _main_dora(
     _send_status(node, "loading")
     reader.start()
     try:
-        timeout = _env_int("POLICY_START_TIMEOUT_SEC", 600)
-        with _connect_ready(sock, socket_path, timeout, stopped) as (io, ready):
+        with _connect_ready(
+            sock, config.socket, config.start_timeout_sec, stopped
+        ) as (io, handshake):
+            session = Session(config, handshake.card)
+            session.log_handshake(handshake)
             with cond:
                 if shared["error"] is not None:
                     raise shared["error"]
                 if stopped.is_set():
                     return
-                shm_writer.slot_count = ready["shm_slot_count"]
-                print(f"Policy input mode: {ready['input_mode']}, SHM slots: {shm_writer.slot_count}", flush=True)
+                shm_writer.slot_count = handshake.shm_slot_count
+                shared["gated"] = session.gated
+                print(
+                    f"Policy model: {handshake.card.name}, input mode: {handshake.input_mode}, "
+                    f"SHM slots: {shm_writer.slot_count}, takeover: {session.mode}, "
+                    f"prior: {handshake.card.wants_prior}",
+                    flush=True,
+                )
                 shared["ready"] = True
                 _send_status(node, "ready")
-            _run_requests(node, io, cond, shared, stopped, session, infer_hz=infer_hz)
+            _run_requests(node, io, cond, shared, stopped, session, infer_hz=config.infer_hz)
     except Exception as exc:
         error = shared["error"]
         if stopped.is_set() and error is None:
@@ -413,7 +397,8 @@ def _main_dora(
     finally:
         stopped.set()
         reader.join()
-        session.close()
+        if session is not None:
+            session.close()
 
 
 def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
@@ -428,8 +413,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
                 delay = 0.0
                 if last_submit is not None and shared["generation"] == last_submit_generation:
                     delay = last_submit + submit_interval - time.monotonic()
-                if (shared["latest"] is not None and shared.get("waiting_chunk") is None and delay <= 0
-                        and not session.requires_plan(shared["generation"], shared.get("execution_plan"))):
+                if shared["latest"] is not None and shared.get("waiting_chunk") is None and delay <= 0:
                     break
                 cond.wait(timeout=delay if delay > 0 else None)
             if shared["error"] is not None:
@@ -439,13 +423,15 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             prepared = shared["latest"]
             shared["latest"] = None
             shared["in_flight_resource"] = prepared.resource
-            shared["retained_resources"][prepared.request["shm"]["sequence"]] = prepared.resource
-            plan = shared.get("execution_plan")
+            shared["retained_resources"][prepared.store["sequence"]] = prepared.resource
+            plans, shared["plan_events"] = shared["plan_events"], []
         wait_done_ns = time.perf_counter_ns()
 
-        control = session.prepare(prepared.generation, prepared.request["metadata"],
-                                  prepared.request["shm"].get("task_prompt"), plan)
-        _serialize_request(prepared, control)
+        session.observe_plans(plans)
+        context = session.prepare(
+            prepared.generation, prepared.metadata, prepared.prompt, prepared.store, prepared.fields
+        )
+        request_json = _serialize_request(prepared, context)
         send_start_ns = time.perf_counter_ns()
         request_period_ms = (
             None
@@ -454,7 +440,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
         )
         last_submit = time.monotonic()
         last_submit_generation = prepared.generation
-        io.write(prepared.request_json + "\n")
+        io.write(request_json + "\n")
         io.flush()
         request_sent_ns = time.perf_counter_ns()
         last_request_sent_ns = request_sent_ns
@@ -463,25 +449,24 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
         response_done_ns = time.perf_counter_ns()
         if not response:
             raise ConnectionError("Policy server disconnected")
+        received_ns = time.time_ns()
         result = json.loads(response)
         response_parsed_ns = time.perf_counter_ns()
-        _validate_input_ack(prepared, result)
 
         with cond:
-            # Releases still apply when Start/Stop or a task change discards the actions.
-            for sequence in result["released_input_sequences"]:
-                shared["retained_resources"].pop(sequence)
-            if result.get("error"):
-                raise RuntimeError(result["error"])
+            # Releases still apply when Start/Stop or a task change discards the actions,
+            # and when the model reports an error.
+            for sequence in result.get("released") or ():
+                shared["retained_resources"].pop(sequence, None)
+            check_reply(result, context.request_id)
             dropped_stale = (
                 not shared["active"] or shared["generation"] != prepared.generation
             )
-            actions = {"positions": [], "timing": result.get("timing", {})}
+            actions = {"positions": [], "timing": (result.get("debug") or {}).get("timing", {})}
             if not dropped_stale:
-                actions = session.complete(control, result)
-                metadata = actions["metadata"]
+                actions = session.complete(context, result, received_ns)
                 if actions["positions"]:
-                    wait_for_execution(shared, metadata)
+                    wait_for_execution(shared, context.request_id)
                 if _send_actions(node, actions):
                     session.sent(actions)
         loop_done_ns = time.perf_counter_ns()
@@ -509,25 +494,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
 def main():
     """Communicate with a local policy server."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(
-        description="Communicate with a local policy server"
-    )
-    parser.add_argument(
-        "--socket",
-        default=os.getenv("SOCKET"),
-        help="The local socket to communicate",
-        type=str,
-    )
-    parser.add_argument(
-        "--infer-hz", type=float, default=None,
-        help="Maximum request submission frequency; wait before selecting latest input",
-    )
-    args = parser.parse_args()
-    options = launch_options()
-    configured_hz = options.pop("infer_hz", 10.0)
-    infer_hz = float(configured_hz if args.infer_hz is None else args.infer_hz)
-    if not math.isfinite(infer_hz) or infer_hz <= 0:
-        parser.error("--infer-hz must be positive and finite")
+    config = node_config.load()
 
     with tempfile.TemporaryDirectory(
         prefix="dora-openarm-local-policy-server", dir="/dev/shm"
@@ -536,13 +503,7 @@ def main():
         print(f"Local policy input transport: {SHM_RING_TRANSPORT}", flush=True)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                _main_dora(
-                    sock,
-                    socket_path=args.socket,
-                    infer_hz=infer_hz,
-                    shm_writer=shm_writer,
-                    **options,
-                )
+                _main_dora(sock, config=config, shm_writer=shm_writer)
         finally:
             shm_writer.close()
 

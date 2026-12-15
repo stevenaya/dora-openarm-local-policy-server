@@ -1,52 +1,34 @@
 # dora-openarm-local-policy-server
 
-OpenArm's caller-side policy control: latest observations, request pacing,
-execution boundaries, action windows and asynchronous chunk logging.
+OpenArm's caller-side policy control. The node keeps the latest observation,
+paces requests, talks to a model process over a Unix socket, and decides
+everything about execution: resets, when a new chunk takes over, which rows go
+to the executor, and what the model is shown of the trajectory being executed.
+The model only predicts.
 
-- Socket mode uses a separate model process and **SHM-only** observation transport.
-- Direct Dora mode runs the same caller session with an in-process backend in
-  that model's Python environment. Native Arrow is available on this path.
-- Input borrowing is opt-in for supported backends on either transport.
-- Neither mode blends or filters commands; those operations remain in the executor.
+- Observations travel through a shared-memory ring; JSON carries their description.
+- Settings come from the experiment file's `policy_node` section, passed whole
+  as JSON in `POLICY_NODE`.
+- The node neither blends nor filters commands; that remains in the executor.
 
-See [serving and transport](docs/serving.md) for the lifecycle, reset and wire contracts.
-In the workspace, use `launch_inference.sh experiment.yaml` with the fixed
-`openarm-policy-entry` dataflow node. Install the node together with the local
-`packages/openarm-policy-runtime` source package; it is not assumed to be on PyPI.
+See [serving](docs/serving.md) for the settings, the message layout (protocol 3),
+takeover timing and the executor contract.
 
-## Optional independent state history
+## Running without a real model
 
-An observer may supply a small `state_history` matrix at a separate cadence from
-camera history. The bridge packs it once, preserving existing image/position
-rows, scheduling and action-window behavior. The shared reader exposes an owned
-`Observation.state_history` even when images are borrowed. See the
-[optional state-history wire contract](docs/serving.md#optional-independently-sampled-state-history).
-Legacy observations without this field remain unchanged.
+`fake_model.py` is a stand-in that speaks the same protocol, checks every request
+strictly and answers with a hold-still trajectory:
 
-## Synchronous stop-and-go
+```bash
+python src/dora_openarm_local_policy_server/fake_model.py --socket-path /dev/shm/fake.socket --prior
+```
 
-Set `policy.args.inference-mode: stop-and-go` in the workspace experiment YAML
-(or `inference_mode` in `OPENARM_POLICY_SESSION`). The default is `async`.
-Use `action-window-start: 0`, choose `action-window-size`, and disable model RTC.
-The caller tags nonempty actions with `inference_mode: stop-and-go` and waits on
-the existing executor `execution_plan` input. Socket and direct Dora use the same
-feedback rules:
+## Stop-and-go
 
-1. `adopted` does not release the pending chunk.
-2. `completed` releases only the matching `sample_chunk_id`, active `chunk_id`
-   and episode attempt. It is sent after the executor sends both arms' final
-   commands, not after measured joint settling.
-3. Discard buffered observations and require `metadata.timestamp` strictly after
-   `completed_timestamp_ns` before starting the next inference.
-4. A matching `rejected` sample permits retry after a new observation newer than
-   `feedback_timestamp_ns`. A lifecycle command clears the gate and boundary.
-
-No timeout silently switches back to asynchronous inference. Missing completion
-feedback leaves the caller waiting; Stop/Start still resets the session. The
-observation timestamp describes observer assembly, not every camera's exposure
-time. Intentional execution waits do not trigger `reset-gap` idle resets in this
-mode; Start, task and prompt resets still apply. Pacing via `infer-hz` remains an
-upper bound. No model/TRT changes are required.
+Set `policy_node.inference_mode: stop-and-go` (with `action_window_start: 0`).
+Every chunk is played from its first row on arrival, and the next request waits
+for the executor's `completed` feedback for the previous chunk and then for an
+observation newer than it. No timeout switches back to asynchronous inference.
 
 ## License
 

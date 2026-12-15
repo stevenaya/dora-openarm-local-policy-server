@@ -1,0 +1,58 @@
+"""Policy-node settings: one JSON object in the ``POLICY_NODE`` environment variable.
+
+The launcher passes the experiment file's ``policy_node`` section through
+unchanged. Unknown keys and wrong types fail here, at startup.
+"""
+
+import json
+import os
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+ENV_VAR = "POLICY_NODE"
+
+
+class Config(BaseModel):
+    """Everything the policy node can be told from outside."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    socket: str
+    start_timeout_sec: float = Field(600.0, gt=0)
+    inference_mode: Literal["async", "stop-and-go"] = "async"
+    infer_hz: float = Field(10.0, gt=0)
+    action_window_start: int = Field(0, ge=0)
+    action_window_size: int | None = Field(None, gt=0)
+    reset_gap: float | None = Field(1.0, ge=0)
+    chunk_log_path: str | None = None
+    chunk_log_queue_size: int = Field(0, ge=0)
+    timing_log_every: int = Field(1, ge=0)
+    loop_timing_log_every: int = Field(20, ge=0)
+    prompt: str = ""
+    # Execution interval = model interval * time_scale (2 = half speed).
+    time_scale: float = Field(1.0, gt=0)
+    # None: "timed" when the model asks for the previous trajectory, else "aligned".
+    takeover_mode: Literal["timed", "aligned", "immediate"] | None = None
+    rtc_margin_ms: float = 10.0
+    rtc_max_lateness_ms: float = Field(50.0, ge=0)
+    rtc_delay_bias_ms: float = 0.0
+
+    @model_validator(mode="after")
+    def _stop_and_go_window(self):
+        if self.inference_mode == "stop-and-go" and self.action_window_start != 0:
+            raise ValueError("stop-and-go requires action_window_start = 0")
+        return self
+
+
+def load(environ=None):
+    """Read and validate ``POLICY_NODE``; raise ``SystemExit`` with a readable message."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get(ENV_VAR) or "{}"
+    try:
+        values = json.loads(raw)
+        if not isinstance(values, dict):
+            raise ValueError("expected a JSON object")
+        return Config(**values)
+    except (ValueError, ValidationError) as error:
+        raise SystemExit(f"Invalid {ENV_VAR} settings: {error}") from error

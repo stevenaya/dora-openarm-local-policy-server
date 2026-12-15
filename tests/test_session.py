@@ -1,158 +1,316 @@
-"""Caller windows and lifecycle against the full-result model interface; CPU only."""
+"""Takeover, prior and windows decided by the node, against the stand-in model."""
 
 import json
 
-import numpy as np
 import pytest
 
+from conftest import make_metadata, make_observation, plan_for
+from dora_openarm_local_policy_server import protocol
+from dora_openarm_local_policy_server.config import Config
+from dora_openarm_local_policy_server.fake_model import FakeModel
 from dora_openarm_local_policy_server.session import Session
-from openarm_policy_runtime import Backend, ModelSession, Observation, Prediction
+
+MS = 1_000_000
+STEP = 33_333_333  # 30 Hz
+T0 = 1_700_000_000_000_000_000
 
 
-class Model(Backend):
-    def __init__(self):
-        self.resets = []
-        self.prefill = self.restart = False
-        self.execution = None
+class Rig:
+    """One session, one stand-in model, a real ring and a hand-driven clock."""
 
-    def reset(self, reason):
-        self.resets.append(reason)
-        return False
+    def __init__(self, ring, model=None, **settings):
+        """Build the session from the stand-in model's card."""
+        self.ring, self.model = ring, model or FakeModel()
+        self.now = T0
+        settings = {"socket": "unused", "reset_gap": None, **settings}
+        card = protocol.parse_handshake(self.model.handshake()).card
+        self.session = Session(Config(**settings), card, clock=lambda: self.now)
 
-    def predict(self, observation):
-        self.observation = observation
-        return Prediction(
-            None if self.prefill else np.repeat(np.arange(8)[:, None], 16, axis=1),
-            execution=self.execution,
-            restart_execution=self.restart,
+    def step(
+        self, observation_ns, *, latency_ns=50 * MS, generation=1, send=True, **metadata
+    ):
+        """Send one observation through prepare, the model and complete."""
+        written = self.ring.write(make_observation(), make_metadata(observation_ns))
+        context = self.session.prepare(
+            generation,
+            make_metadata(observation_ns, **metadata),
+            "task",
+            written.store,
+            written.fields,
+        )
+        reply = json.loads(json.dumps(self.model.infer(context.wire)))
+        action = self.session.complete(context, reply, self.now + latency_ns)
+        if send:
+            self.session.sent(action)
+        return context, action
+
+    def adopt(self, chunk_id, start_ns, value, rows=300, received_ns=None):
+        """Report that the executor adopted ``chunk_id`` at ``start_ns`` on a 250 Hz grid."""
+        self.session.observe_plans(
+            [
+                plan_for(
+                    chunk_id,
+                    start_ns,
+                    [[value + i * 0.001] * 16 for i in range(rows)],
+                    received_ns=received_ns,
+                )
+            ]
         )
 
 
-def run(caller, model, generation=1, *, prompt="task", trial="one", plan=None):
-    metadata = {
-        "timestamp": 100,
-        "inference_trial_id": trial,
-        "episode_attempt_id": str(generation),
+def test_first_chunk_restarts_and_plays_on_arrival(ring):
+    """Send no prior on the first chunk and play it from row 0 on arrival."""
+    rig = Rig(ring)
+    context, action = rig.step(T0 - 20 * MS)
+    assert context.wire["reset"] is True and "prior" not in context.wire
+    assert set(context.wire) == {"id", "reset", "obs", "meta"}
+    assert context.wire["meta"] == {"episode": 3, "attempt": "attempt"}
+    assert "t_ns" not in context.wire["obs"] and context.wire["obs"]["history"] == {
+        "dt_ns": [0]
     }
-    request = caller.prepare(generation, metadata, prompt, plan)
-    obs = Observation(100, np.zeros((1, 16)), {}, prompt, request["metadata"].copy())
-    obs.execution_plan = request["execution_plan"]
-    result = ModelSession(model).handle_observation(obs, control=request)
-    return request, result
-
-
-def test_full_result_and_first_window_not_consumed_until_sent():
-    caller, model = Session(action_window_start=3, action_window_size=2), Model()
-    request, result = run(caller, model)
-    assert len(result["positions"]) == 8 and "action_window_start" not in result
-    action = caller.complete(request, result)
-    assert caller.first and action["positions"][0][0] == 0
-    assert action["metadata"]["chunk_id"] == request["chunk_id"]
-    caller.sent(action)
-    request, result = run(caller, model)
-    action = caller.complete(request, result)
-    assert action["positions"][0][0] == 3 and len(action["positions"]) == 2
-    assert model.resets == ["request"]
-
-
-def test_prefill_and_discarded_inflight_result_preserve_first_window():
-    caller, model = Session(action_window_start=3), Model()
-    model.prefill = True
-    request, result = run(caller, model)
-    caller.sent(caller.complete(request, result))
-    assert caller.first and not caller.reset_pending
-    model.prefill = False
-    old_request, old_result = run(caller, model)
-    # Transport rejects this old result rather than handing it to complete().
-    request, result = run(caller, model, 2)
-    action = caller.complete(request, result)
-    assert action["metadata"]["reset"] and action["positions"][0][0] == 0
-    assert action["metadata"]["chunk_id"] != old_request["chunk_id"]
-    assert len(old_result["positions"]) == 8
-
-
-def test_cache_resets_and_task_restart_are_distinct():
-    caller, model = Session(action_window_start=3, action_window_size=2), Model()
-    request, result = run(caller, model)
-    caller.sent(caller.complete(request, result))
-    request, result = run(caller, model, prompt="changed")
-    assert request["reset_reason"] == "prompt" and not request["restart_execution"]
-    caller.sent(caller.complete(request, result))
-    caller.last_end -= 5
-    request, result = run(caller, model, prompt="changed")
-    assert request["reset_reason"] == "idle"
-    caller.sent(caller.complete(request, result))
-    request, result = run(caller, model, prompt="changed", trial="two", plan={"chunk_id": "old"})
-    assert request["reset_reason"] == "trial" and request["restart_execution"]
-    assert request["execution_plan"] is None
-    assert caller.complete(request, result)["positions"][0][0] == 0
-
-
-def test_rtc_handoff_uses_model_offset_once_and_requires_adopted_plan():
-    caller, model = Session(action_window_start=3, action_window_size=2), Model()
-    model.execution = {
-        "based_on_chunk_id": "",
-        "action_window_start": 0,
-        "action_origin_timestamp_ns": 0,
-        "takeover_timestamp_ns": 0,
-    }
-    request, result = run(caller, model)
-    caller.sent(caller.complete(request, result))
-    assert caller.requires_plan(1, None)
-    assert caller.requires_plan(1, {"positions": []})
-    assert not caller.requires_plan(2, None)
-    plan = {"chunk_id": request["chunk_id"], "positions": [[1]]}
-    assert not caller.requires_plan(1, plan)
-    model.execution = {
-        "based_on_chunk_id": plan["chunk_id"],
-        "action_window_start": 4,
-        "action_origin_timestamp_ns": 100,
-        "takeover_timestamp_ns": 200,
-    }
-    request, result = run(caller, model, plan=plan)
-    action = caller.complete(request, result)
-    assert action["positions"][0][0] == 4 and len(action["positions"]) == 2
-    assert action["metadata"]["takeover_timestamp_ns"] == 200
-
-
-def test_restart_during_prefill_and_caller_log(tmp_path):
-    log = tmp_path / "chunks.jsonl"
-    caller, model = Session(action_window_start=3, chunk_log_path=log), Model()
-    request, result = run(caller, model)
-    caller.sent(caller.complete(request, result))
-    model.prefill = model.restart = True
-    request, result = run(caller, model)
-    caller.sent(caller.complete(request, result))
-    assert caller.first
-    model.prefill = model.restart = False
-    request, result = run(caller, model)
-    assert request["restart_execution"]
-    action = caller.complete(request, result)
-    caller.sent(action)
-    caller.close()
-    records = [json.loads(line) for line in log.read_text().splitlines()]
-    assert records[-1]["chunk_id"] == request["chunk_id"]
-    assert len(records[-1]["full_positions"]) == 8
-    assert records[-1]["selected_positions"][0][0] == 0
-
-
-@pytest.mark.parametrize("start,size", [(-1, 2), (1, 0)])
-def test_invalid_window(start, size):
-    with pytest.raises(ValueError, match="window"):
-        Session(action_window_start=start, action_window_size=size)
-
-
-def test_yaml_variable_values_are_converted_once():
-    caller = Session(
-        action_window_start="3",
-        action_window_size="18",
-        reset_gap="1.0",
-        timing_log_every="0",
-        chunk_log_queue_size="0",
+    metadata = action["metadata"]
+    assert metadata["reset"] is True and metadata["chunk_id"] == context.request_id
+    assert metadata["row_timestamps_ns"][:3] == [0, STEP, 2 * STEP]
+    assert (
+        "takeover_timestamp_ns" not in metadata and "based_on_chunk_id" not in metadata
     )
-    assert (caller.window_start, caller.window_size, caller.reset_gap, caller.timing_log_every) == (
-        3,
-        18,
-        1.0,
-        0,
+    assert metadata["interval"] == STEP and metadata["execution_interval_ns"] == STEP
+    assert metadata["timestamp"] == metadata["generated_timestamp_ns"] == T0 + 50 * MS
+    assert len(action["positions"]) == 48
+
+
+def test_aligned_is_the_default_without_prior(ring):
+    """Place rows on the observation's clock when the model wants no prior."""
+    rig = Rig(ring, action_window_start=2, action_window_size=10)
+    rig.step(T0)
+    rig.now = T0 + 100 * MS
+    context, action = rig.step(T0 + 80 * MS)
+    assert rig.session.mode == "aligned" and context.wire["reset"] is False
+    metadata = action["metadata"]
+    assert metadata["reset"] is False and metadata["action_window_start"] == 2
+    assert (
+        metadata["row_timestamps_ns"][0] == T0 + 80 * MS + 2 * STEP
+    )  # origin + skipped rows
+    assert len(action["positions"]) == 10 and "takeover_timestamp_ns" not in metadata
+
+
+def test_timed_takeover_with_prior(ring):
+    """Compute takeover and frozen rows, send the prior and hand over from the takeover row."""
+    rig = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_max_lateness_ms=40)
+    first, _ = rig.step(T0)
+    assert rig.session.mode == "timed" and rig.session.gated
+    # The executor received the first chunk 60 ms after it was requested and adopted it.
+    rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    assert rig.session.delay.value_ns == 60 * MS
+    rig.now = T0 + 200 * MS
+    observation_ns = T0 + 180 * MS
+    context, action = rig.step(observation_ns)
+    takeover = rig.now + 60 * MS + 10 * MS
+    frozen = -(-(takeover - observation_ns) // STEP)
+    assert context.takeover_ns == takeover and context.frozen == frozen == 3
+    prior = context.wire["prior"]
+    # Only the rows the old trajectory covers: it ends 1076 ms after row 0, so 33 rows, not 48.
+    assert (
+        prior["frozen"] == 3
+        and len(prior["actions"]) == 33
+        and len(prior["actions"][0]) == 16
     )
+    # Row 0 of the prior is the old trajectory at the observation time.
+    assert prior["actions"][0][0] == pytest.approx(1.0 + 0.001 * 30, abs=1e-4)
+    metadata = action["metadata"]
+    assert (
+        metadata["takeover_timestamp_ns"] == takeover
+        and metadata["max_lateness_ns"] == 40 * MS
+    )
+    assert (
+        metadata["based_on_chunk_id"] == first.request_id and metadata["reset"] is False
+    )
+    times = metadata["row_timestamps_ns"]
+    assert times[0] <= takeover < times[1] and times[0] == observation_ns + 2 * STEP
+    assert metadata["action_window_start"] == 2
+    # The stand-in model froze the prefix, so the handed-over rows continue the old trajectory.
+    assert action["positions"][0][0] == pytest.approx(prior["actions"][2][0])
+
+
+def test_prior_restarts_when_old_trajectory_runs_out_or_is_all_frozen(ring):
+    """Restart without a prior when the old trajectory cannot cover the hand-over."""
+    rig = Rig(ring, FakeModel(prior=True, horizon=4))
+    first, _ = rig.step(T0)
+    rig.adopt(
+        first.request_id, T0 + 10 * MS, 1.0, rows=10, received_ns=T0 + 10 * MS
+    )  # ends at +46 ms
+    rig.now = T0 + 300 * MS
+    context, action = rig.step(T0 + 290 * MS)
+    assert (
+        context.restart
+        and "ends before" in context.restart_reason
+        and "prior" not in context.wire
+    )
+    assert (
+        action["metadata"]["reset"] is True
+        and action["metadata"]["row_timestamps_ns"][0] == 0
+    )
+    # A long plan, but a delay so large that every row would be frozen.
+    rig.adopt(
+        context.request_id,
+        T0 + 300 * MS,
+        2.0,
+        rows=2000,
+        received_ns=T0 + 300 * MS + 400 * MS,
+    )
+    rig.now = T0 + 800 * MS
+    assert rig.session.delay.value_ns == pytest.approx(
+        49 * MS
+    )  # 0.9 * 10 ms + 0.1 * 400 ms
+    context, _ = rig.step(
+        T0 + 700 * MS
+    )  # 159 ms from row 0 to takeover: 5 rows of a 4-row chunk
+    assert context.restart and "horizon" in context.restart_reason
+
+
+def test_time_scale_stretches_rows_and_prior_grid(ring):
+    """Stretch row times and the prior's grid by the time scale."""
+    rig = Rig(ring, FakeModel(prior=True), time_scale=2.0, takeover_mode="aligned")
+    first, action = rig.step(T0)
+    assert action["metadata"]["row_timestamps_ns"][1] == 2 * STEP
+    assert (
+        action["metadata"]["interval"] == STEP
+        and action["metadata"]["action_time_scale"] == 2.0
+    )
+    rig.adopt(first.request_id, T0 + 10 * MS, 0.0, rows=1000, received_ns=T0 + 10 * MS)
+    rig.now = T0 + 100 * MS
+    context, action = rig.step(T0 + 90 * MS)
+    rows = context.wire["prior"]["actions"]
+    # Old trajectory rises 0.001 per 4 ms; the prior is sampled every 66.7 ms.
+    assert rows[1][0] - rows[0][0] == pytest.approx(
+        0.001 * (2 * STEP) / (4 * MS), rel=1e-3
+    )
+    assert (
+        action["metadata"]["row_timestamps_ns"][1]
+        - action["metadata"]["row_timestamps_ns"][0]
+        == 2 * STEP
+    )
+    assert (
+        "takeover_timestamp_ns" not in action["metadata"]
+    )  # prior does not force timed takeover
+
+
+def test_delay_bias_moves_row_zero_back(ring):
+    """Move row 0 earlier by the configured bias."""
+    rig = Rig(ring, rtc_delay_bias_ms=30)
+    rig.step(T0)
+    rig.now = T0 + 100 * MS
+    context, action = rig.step(T0 + 80 * MS)
+    assert context.origin_ns == T0 + 50 * MS
+    assert action["metadata"]["row_timestamps_ns"][0] == T0 + 50 * MS
+
+
+def test_reply_dt_and_missing_timing(ring):
+    """Use the reply's own row offsets, and fail when no timing exists at all."""
+    rig = Rig(ring, FakeModel(reply_dt=True, horizon=3))
+    _, action = rig.step(T0)
+    assert action["metadata"]["row_timestamps_ns"] == [0, STEP, round(2e9 / 30)]
+    assert "execution_interval_ns" not in action["metadata"]
+    context = rig.session.prepare(1, make_metadata(T0 + 1), "task", {}, [])
+    with pytest.raises(ValueError, match="No action timing"):
+        rig.session.complete(
+            context, {"id": context.request_id, "actions": [[0.0] * 16]}, T0
+        )
+
+
+def test_stop_and_go_is_always_immediate(ring):
+    """Keep stop-and-go immediate and without a prior."""
+    rig = Rig(ring, FakeModel(prior=True), inference_mode="stop-and-go")
+    first, _ = rig.step(T0)
+    rig.adopt(first.request_id, T0 + 10 * MS, 1.0, received_ns=T0 + 10 * MS)
+    rig.now = T0 + 100 * MS
+    context, action = rig.step(T0 + 90 * MS)
+    assert (
+        "prior" not in context.wire
+        and action["metadata"]["inference_mode"] == "stop-and-go"
+    )
+    assert action["metadata"]["row_timestamps_ns"][0] == 0 and rig.session.gated
+
+
+def test_reset_on_trial_and_prompt_change_and_new_episode(ring):
+    """Reset the model on a new episode or trial and restart execution."""
+    rig = Rig(ring, FakeModel(timestamp=True))
+    context, _ = rig.step(T0, inference_trial_id="one")
+    assert context.reset_reason == "request" and context.wire["obs"]["t_ns"] == T0
+    context, _ = rig.step(T0 + 1, inference_trial_id="one")
+    assert context.reset_reason is None and not context.restart
+    context, action = rig.step(T0 + 2, inference_trial_id="two")
+    assert (
+        context.reset_reason == "trial"
+        and context.restart
+        and action["metadata"]["reset"]
+    )
+    assert context.wire["meta"]["trial"] == "two"
+    context, _ = rig.step(T0 + 3, generation=2, inference_trial_id="two")
+    assert context.reset_reason == "request" and context.restart
+
+
+def test_error_reply_and_wrong_id(ring):
+    """Stop on an error reply or a reply to another request."""
+    rig = Rig(ring)
+    context = rig.session.prepare(1, make_metadata(T0), "task", {}, [])
+    with pytest.raises(RuntimeError, match="CUDA"):
+        rig.session.complete(context, {"error": "CUDA out of memory"}, T0)
+    with pytest.raises(RuntimeError, match="expected"):
+        rig.session.complete(context, {"id": "other", "actions": []}, T0)
+
+
+def test_chunk_log_and_handshake_file(ring, tmp_path):
+    """Write one log record per reply with the added fields, and the handshake file."""
+    model = FakeModel(prior=True)
+    rig = Rig(ring, model, chunk_log_path=str(tmp_path / "run" / "chunk_log.jsonl"))
+    rig.session.log_handshake(protocol.parse_handshake(model.handshake()))
+    first, _ = rig.step(
+        T0, source_timestamps=json.dumps({"camera_ceiling": [T0 - 5 * MS]})
+    )
+    rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    rig.now = T0 + 200 * MS
+    second, action = rig.step(T0 + 180 * MS)
+    assert (
+        "source_timestamps" not in action["metadata"]
+    )  # recorded, not passed downstream
+    empty = rig.session.prepare(1, make_metadata(T0 + 300 * MS), "task", {}, [])
+    rig.session.complete(
+        empty, {"id": empty.request_id, "actions": []}, rig.now + 5 * MS
+    )
+    rig.session.close()
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "run" / "chunk_log.jsonl").read_text().splitlines()
+    ]
+    assert [record["chunk_id"] for record in records] == [
+        first.request_id,
+        second.request_id,
+        empty.request_id,
+    ]
+    one, two, three = records
+    assert (
+        one["schema"] == "openarm_policy_chunk_v2"
+        and one["restart"]
+        and one["prior"] is None
+    )
+    assert one["source_timestamps"] == {"camera_ceiling": [T0 - 5 * MS]}
+    assert len(one["full_positions"]) == 48 and one["observation_timestamp"] == T0
+    assert two["prior"]["frozen"] == 3 and two["takeover_mode"] == "timed"
+    assert (
+        two["takeover_timestamp_ns"] == second.takeover_ns
+        and two["delay_estimate_ns"] == 60 * MS
+    )
+    assert two["previous_receipt"] == {
+        "chunk_id": first.request_id,
+        "executor_received_timestamp_ns": T0 + 60 * MS,
+        "adopted": True,
+    }
+    assert (
+        two["sent_timestamp_ns"] == T0 + 200 * MS
+        and two["received_timestamp_ns"] == T0 + 250 * MS
+    )
+    assert two["model_interval_ns"] == STEP and two["history_dt_ns"] == [0]
+    assert three["selected_positions"] == [] and three["row_timestamps_ns"] == []
+    shake = json.loads((tmp_path / "run" / "handshake.jsonl").read_text())
+    assert shake["reply"]["protocol"] == 3 and shake["takeover_mode"] == "timed"
