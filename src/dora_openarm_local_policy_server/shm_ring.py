@@ -1,12 +1,13 @@
 """Application-owned shared-memory transport for policy observations."""
 
 from dataclasses import dataclass
+import math
 import mmap
 import os
 import tempfile
 
 import numpy as np
-from openarm_policy_runtime.transport import state_history_from_arrow
+import pyarrow as pa
 
 
 SHM_RING_TRANSPORT = "shm_ring_v1"
@@ -54,6 +55,99 @@ def _reshape_list_field(field, element_shape, name):
     return values.reshape(len(field), *element_shape)
 
 
+_STATE_HISTORY_METADATA = (
+    "state_history_delta_indices",
+    "state_history_hz",
+    "state_history_timestamps",
+)
+
+
+def _integers(value):
+    return tuple(map(int, value.split(",") if isinstance(value, str) else value))
+
+
+def _validate_state_history(state_history, position, metadata):
+    """Check the optional independent state timeline against its metadata."""
+    supplied = [key in metadata for key in _STATE_HISTORY_METADATA]
+    if state_history is None:
+        if any(supplied):
+            raise ValueError("state_history metadata requires a state_history field")
+        return
+    if not all(supplied):
+        raise ValueError(
+            "state_history requires offsets, rate, and timestamps metadata"
+        )
+    if (
+        state_history.dtype != np.float32
+        or state_history.ndim != 2
+        or not len(state_history)
+        or state_history.shape[1] != position.shape[1]
+    ):
+        raise ValueError("state_history must be float32 [history, position_dof]")
+    if not np.isfinite(state_history).all():
+        raise ValueError("Non-finite state_history")
+    indices = _integers(metadata["state_history_delta_indices"])
+    if (
+        len(indices) != len(state_history)
+        or indices[-1] != 0
+        or tuple(sorted(set(indices))) != indices
+    ):
+        raise ValueError(
+            "state_history offsets must be unique, increasing, causal, and end at zero"
+        )
+    rate = float(metadata["state_history_hz"])
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("state_history_hz must be positive and finite")
+    stamps = _integers(metadata["state_history_timestamps"])
+    current = int(metadata["timestamp"])
+    if (
+        len(stamps) != len(indices)
+        or any(a > b for a, b in zip(stamps, stamps[1:]))
+        or stamps[-1] != current
+    ):
+        raise ValueError(
+            "state_history timestamps must be chronological, causal, "
+            "and end at current timestamp"
+        )
+    if not np.array_equal(state_history[-1], position[-1]):
+        raise ValueError(
+            "Current state_history sample differs from current position row"
+        )
+
+
+def _state_history(observation, metadata, position):
+    """Read the state matrix stored only in the current (last) image row, as an owned array.
+
+    The optional field is list<list<float32>>; every row but the last is null.
+    """
+    if "state_history" not in {field.name for field in observation.type}:
+        _validate_state_history(None, position, metadata)
+        return None
+    column = observation.field("state_history")
+    if (
+        not pa.types.is_list(column.type)
+        or not pa.types.is_list(column.type.value_type)
+        or not pa.types.is_float32(column.type.value_type.value_type)
+    ):
+        raise ValueError("Arrow state_history must be list<list<float32>>")
+    if (
+        len(column) != len(position)
+        or column.null_count != len(column) - 1
+        or not column[-1].is_valid
+    ):
+        raise ValueError(
+            "Arrow state_history must occur only in the current image/qpos row"
+        )
+    try:
+        history = np.array(column[-1].as_py(), dtype=np.float32, copy=True, order="C")
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "Arrow state_history contains a ragged/invalid state matrix"
+        ) from error
+    _validate_state_history(history, position, metadata)
+    return history
+
+
 def _observation_arrays(observation, metadata):
     field_names = {field.name for field in observation.type.fields}
     position = observation.field("position")
@@ -69,7 +163,7 @@ def _observation_arrays(observation, metadata):
             "position",
         )
     }
-    state_history = state_history_from_arrow(observation, metadata, arrays["position"])
+    state_history = _state_history(observation, metadata, arrays["position"])
     if state_history is not None:
         # Independent state cadence; do not repeat the matrix for every image.
         arrays["state_history"] = state_history
