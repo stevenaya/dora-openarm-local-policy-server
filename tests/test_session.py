@@ -244,7 +244,7 @@ def test_card_offset_moves_every_row(ring):
     )
     assert action["metadata"]["row_timestamps_ns"][0] == observation_ns + 2 * STEP
     assert action["record"]["window_start"] == 1
-    assert action["record"]["origin_timestamp_ns"] == observation_ns + STEP
+    assert action["record"]["action_timestamps_ns"][0] == observation_ns + STEP
 
     early = Rig(ring, FakeModel(offset=-1.5), takeover_mode="aligned")
     early.step(T0)
@@ -381,7 +381,9 @@ def test_record_of_every_reply(ring):
     assert one["restart_reason"] == "first chunk" and one["reset_reason"] == "request"
     assert one["prior"] is None and one["takeover_timestamp_ns"] is None
     assert one["source_timestamps"] == sources  # the observer's text, as it came
-    assert len(one["actions"]) == 48 and len(one["row_timestamps_ns"]) == 48
+    assert len(one["actions"]) == 48 and one["window_rows"] == 48
+    # Played from arrival, yet the record keeps every row's own time.
+    assert one["action_timestamps_ns"][:2] == [T0, T0 + STEP]
     assert one["window_start"] == 0 and one["history_dt_ns"] == [0]
     assert json.loads(one["params"]) == {} and "policy_ms" in json.loads(one["timing"])
 
@@ -390,16 +392,17 @@ def test_record_of_every_reply(ring):
     assert two["prior"] == second.prior and two["based_on_chunk_id"] == first.request_id
     assert two["takeover_timestamp_ns"] == second.takeover_ns
     assert two["delay_estimate_ns"] == 60 * MS
-    assert two["origin_timestamp_ns"] == T0 + 180 * MS
+    assert two["action_timestamps_ns"] == [T0 + 180 * MS + i * STEP for i in range(48)]
     assert two["sent_timestamp_ns"] == T0 + 200 * MS
     assert two["received_timestamp_ns"] == T0 + 250 * MS
-    # Rows handed to the executor: window_start and one time per row.
+    # Rows handed to the executor: where they start and how many.
     assert two["window_start"] == two["frozen"] - 1
-    assert len(two["row_timestamps_ns"]) == 48 - two["window_start"]
+    assert two["window_rows"] == 48 - two["window_start"]
     assert two["source_timestamps"] is None
 
     assert three["chunk_id"] == empty.request_id
-    assert three["actions"] == [] and three["row_timestamps_ns"] == []
+    assert three["actions"] == [] and three["action_timestamps_ns"] == []
+    assert three["window_rows"] == 0
 
 
 def test_a_rejected_chunk_updates_the_delay_but_not_the_trajectory(ring):

@@ -42,14 +42,14 @@ RECORD_TYPE = pa.struct(
         # What the node decided.
         ("restart_reason", pa.string()),
         ("takeover_mode", pa.string()),
-        ("origin_timestamp_ns", pa.int64()),
         ("takeover_timestamp_ns", pa.int64()),
         ("delay_estimate_ns", pa.float64()),
         ("based_on_chunk_id", pa.string()),
         # What came back and what was handed to the executor.
         ("actions", _ROWS),
+        ("action_timestamps_ns", _TIMES),
         ("window_start", pa.int64()),
-        ("row_timestamps_ns", _TIMES),
+        ("window_rows", pa.int64()),
         ("model_log", pa.string()),
         ("timing", pa.string()),
     ]
@@ -347,11 +347,10 @@ class Session:
             if context.metadata.get(key) is not None
         }
         metadata["reset"] = bool(context.restart and rows)
-        selected, row_times, window_start = [], [], 0
-        first_row_ns = context.origin_ns
+        selected, action_times, window_start = [], [], 0
         if rows:
             offsets = self._row_offsets(reply.get("dt_ns"), rows)
-            first_row_ns = context.origin_ns + offsets[0]
+            action_times = [context.origin_ns + offset for offset in offsets]
             chosen = timing.handoff(
                 context.mode,
                 offsets,
@@ -396,13 +395,13 @@ class Session:
             "reset_reason": context.reset_reason,
             "restart_reason": context.restart_reason,
             "takeover_mode": context.mode,
-            "origin_timestamp_ns": first_row_ns,
             "takeover_timestamp_ns": metadata.get("takeover_timestamp_ns"),
             "delay_estimate_ns": context.delay_estimate_ns,
             "based_on_chunk_id": context.based_on_chunk_id,
             "actions": full,
+            "action_timestamps_ns": action_times,
             "window_start": window_start,
-            "row_timestamps_ns": row_times,
+            "window_rows": len(selected),
             "model_log": _text(model_log),
             "timing": _text(debug.get("timing") or {}),
         }

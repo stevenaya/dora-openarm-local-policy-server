@@ -237,16 +237,18 @@ apply is null.
 | `reset_reason` | string | why `reset` was sent (`request`, `trial`, `prompt`, `idle`); null when it was not |
 | `restart_reason` | string | why the chunk was a restart; null when it was not |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
-| `origin_timestamp_ns` | int64 | time of row 0 of `actions` |
 | `takeover_timestamp_ns` | int64 | `timed` only |
 | `delay_estimate_ns` | float64 | the estimate used for this request |
 | `based_on_chunk_id` | string | plan the prior was sampled from |
 | `actions` | list of list of float64 | the model's full reply |
+| `action_timestamps_ns` | list of int64 | when each row of `actions` is meant to be executed; always absolute |
 | `window_start` | int64 | first row handed to the executor |
-| `row_timestamps_ns` | list of int64 | time of each handed-over row; its length is the row count |
+| `window_rows` | int64 | number of rows handed to the executor |
 | `model_log` | string | JSON of the model's `debug.log` |
 | `timing` | string | JSON of the model's `debug.timing` |
 
 The rows handed to the executor are `actions[window_start : window_start +
-len(row_timestamps_ns)]`. Executor receipts are recorded separately, from the
+window_rows]`, with the matching entries of `action_timestamps_ns`; in
+`immediate` mode the executor is given those times counted from the first
+handed-over row instead, and plays from arrival. Executor receipts are recorded separately, from the
 executor's own output; join on `chunk_id`.

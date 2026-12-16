@@ -148,7 +148,7 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
     assert metadata == {"episode_attempt_id": "attempt"}
     (row,) = record.to_pylist()
     assert row["chunk_id"] == request["id"] and row["observation_timestamp_ns"] == T0
-    assert len(row["actions"]) == 5 and len(row["row_timestamps_ns"]) == 3
+    assert len(row["actions"]) == 5 and row["window_rows"] == 3
     # Whoever records the run gets the model card with the ready status.
     ready = next(
         metadata
