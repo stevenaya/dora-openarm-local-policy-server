@@ -37,7 +37,7 @@ class DelayEstimate:
 
 
 class Timeline:
-    """The trajectory the executor is following, stitched from its published plans."""
+    """The trajectory the executor is following, stitched from its adopted plans."""
 
     def __init__(self):
         """Start empty."""
@@ -48,7 +48,6 @@ class Timeline:
         self.times = np.empty(0, dtype=np.int64)
         self.positions = None
         self.chunk_id = ""
-        self._adopted = None
 
     @property
     def empty(self):
@@ -60,22 +59,18 @@ class Timeline:
         """Time of the last planned row."""
         return int(self.times[-1])
 
-    def adopt(self, plan):
+    def adopt(self, chunk_id, timestamps_ns, positions):
         """Append a newly adopted plan; rows of older plans at or after its start are dropped."""
-        times = np.asarray(plan["row_timestamps_ns"], dtype=np.int64)
-        positions = np.asarray(plan["positions"], dtype=np.float32)
+        times = np.asarray(timestamps_ns, dtype=np.int64)
+        positions = np.asarray(positions, dtype=np.float32)
         if times.size == 0 or positions.ndim != 2 or len(positions) != times.size:
             raise ValueError("Execution plan needs one timestamp per position row")
-        key = (plan.get("chunk_id", ""), int(times[0]), times.size)
-        if key == self._adopted:
-            return  # Receipts repeat the active plan unchanged.
-        self._adopted = key
         if not self.empty and self.positions.shape[1] == positions.shape[1]:
             keep = (self.times < times[0]) & (self.times >= times[0] - _HISTORY_NS)
             times = np.concatenate((self.times[keep], times))
             positions = np.concatenate((self.positions[keep], positions))
         self.times, self.positions = times, positions
-        self.chunk_id = plan.get("chunk_id", "")
+        self.chunk_id = chunk_id
 
     def sample(self, start_ns, interval_ns, max_rows=None):
         """Resample from ``start_ns`` every ``interval_ns``; only rows the trajectory covers.

@@ -41,27 +41,24 @@ def ring(tmp_path):
     writer.close()
 
 
-def plan_for(
+def receipt_for(
     chunk_id,
     start_ns,
     positions,
     *,
     step_ns=4_000_000,
-    sample=None,
-    status="adopted",
     received_ns=None,
 ):
-    """Build an executor plan/receipt as published on ``execution_plan``."""
+    """Build the executor's ``adopted`` receipt of ``chunk_id``."""
     positions = np.asarray(positions, dtype=np.float32)
     return {
         "chunk_id": chunk_id,
-        "positions": positions.tolist(),
-        "row_timestamps_ns": [
+        "status": "adopted",
+        "timestamp_ns": start_ns,
+        "received_timestamp_ns": start_ns if received_ns is None else received_ns,
+        "plan_timestamps_ns": [
             start_ns + index * step_ns for index in range(len(positions))
         ],
-        "start_timestamp_ns": start_ns,
-        "sample_chunk_id": sample or chunk_id,
-        "execution_status": status,
-        "feedback_timestamp_ns": start_ns,
-        "received_timestamp_ns": start_ns if received_ns is None else received_ns,
+        "plan_positions": positions.tolist(),
+        "blend_policy_points": 0,
     }

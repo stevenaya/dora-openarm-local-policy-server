@@ -27,13 +27,11 @@ def test_timeline_resamples_only_covered_rows_and_stitches_plans():
     """Resample only covered rows and keep earlier rows when a new plan takes over."""
     line = timing.Timeline()
     assert line.sample(0, 10 * MS) is None
-    first = {
-        "chunk_id": "a",
-        "row_timestamps_ns": [1000 * MS + i * 4 * MS for i in range(26)],
-        "positions": [[float(i)] * 2 for i in range(26)],
-    }
-    line.adopt(first)
-    line.adopt(first)  # a repeated receipt changes nothing
+    line.adopt(
+        "a",
+        [1000 * MS + i * 4 * MS for i in range(26)],
+        [[float(i)] * 2 for i in range(26)],
+    )
     assert line.end_ns == 1100 * MS and line.chunk_id == "a"
     rows = line.sample(1010 * MS, 30 * MS)
     assert rows.shape == (4, 2)  # 1010, 1040, 1070, 1100; nothing past the end
@@ -43,13 +41,7 @@ def test_timeline_resamples_only_covered_rows_and_stitches_plans():
     early = line.sample(990 * MS, 30 * MS)  # before the first plan the pose was held
     assert early[:, 0] == pytest.approx([0.0, 5.0, 12.5, 20.0])
     # A plan adopted at 1050 replaces the old rows from there on, keeps the ones before.
-    line.adopt(
-        {
-            "chunk_id": "b",
-            "row_timestamps_ns": [1050 * MS, 1150 * MS],
-            "positions": [[100.0, 100.0], [200.0, 200.0]],
-        }
-    )
+    line.adopt("b", [1050 * MS, 1150 * MS], [[100.0, 100.0], [200.0, 200.0]])
     assert line.chunk_id == "b" and line.end_ns == 1150 * MS
     rows = line.sample(1040 * MS, 10 * MS)
     assert rows[0, 0] == pytest.approx(10.0) and rows[1, 0] == pytest.approx(100.0)
@@ -59,7 +51,7 @@ def test_timeline_resamples_only_covered_rows_and_stitches_plans():
 def test_timeline_rejects_mismatched_plan():
     """Reject a plan whose rows and times differ in number."""
     with pytest.raises(ValueError):
-        timing.Timeline().adopt({"row_timestamps_ns": [1, 2], "positions": [[0.0]]})
+        timing.Timeline().adopt("a", [1, 2], [[0.0]])
 
 
 def test_row_offsets_from_card_reply_and_scale():

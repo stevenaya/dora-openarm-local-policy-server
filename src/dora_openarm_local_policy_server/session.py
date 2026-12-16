@@ -1,4 +1,4 @@
-"""Caller-owned execution state: resets, takeover timing, the prior, windows and the chunk log.
+"""Caller-owned execution state: resets, takeover timing, the prior, windows and the record.
 
 The model only predicts. When a new chunk takes over, which of its rows are
 handed to the executor, and what the model is shown of the trajectory already
@@ -8,20 +8,55 @@ being executed are all decided here.
 from dataclasses import dataclass
 import json
 import logging
-from pathlib import Path
 import time
 import uuid
 
 import numpy as np
-from openarm_policy_runtime import AsyncChunkLogger
+import pyarrow as pa
 
 from . import protocol, timing
 
 LOGGER = logging.getLogger(__name__)
 
-CHUNK_LOG_SCHEMA = "openarm_policy_chunk_v2"
-# Observer metadata that is recorded in the chunk log but not passed downstream.
-_LOG_ONLY_METADATA = ("source_timestamps", "state_history_source_timestamps")
+_ROWS = pa.list_(pa.list_(pa.float64()))
+_TIMES = pa.list_(pa.int64())
+# One row of the recorder's policy_requests table: what the model was shown,
+# what the node decided, and what came back. Fixed types, so a column never
+# changes type between requests. Free-form values are JSON text.
+RECORD_TYPE = pa.struct(
+    [
+        ("chunk_id", pa.string()),
+        ("sent_timestamp_ns", pa.int64()),
+        ("received_timestamp_ns", pa.int64()),
+        # What the model was shown.
+        ("prompt", pa.string()),
+        ("observation_timestamp_ns", pa.int64()),
+        ("history_dt_ns", _TIMES),
+        ("state_history_dt_ns", _TIMES),
+        ("source_timestamps", pa.string()),
+        ("state_history_source_timestamps", pa.string()),
+        ("params", pa.string()),
+        ("prior", _ROWS),
+        ("frozen", pa.int64()),
+        ("reset_reason", pa.string()),
+        # What the node decided.
+        ("restart_reason", pa.string()),
+        ("takeover_mode", pa.string()),
+        ("origin_timestamp_ns", pa.int64()),
+        ("takeover_timestamp_ns", pa.int64()),
+        ("delay_estimate_ns", pa.float64()),
+        ("based_on_chunk_id", pa.string()),
+        # What came back and what was handed to the executor.
+        ("actions", _ROWS),
+        ("window_start", pa.int64()),
+        ("row_timestamps_ns", _TIMES),
+        ("model_log", pa.string()),
+        ("timing", pa.string()),
+    ]
+)
+# What the executor reads from a chunk; nothing else of the observation
+# metadata is passed downstream.
+_EXECUTOR_METADATA = ("episode_attempt_id",)
 
 
 @dataclass
@@ -86,13 +121,7 @@ class Session:
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
         self.timeline = timing.Timeline()
-        self.last_receipt = None
         self._awaiting_receipt = {}
-        self.chunk_log = (
-            AsyncChunkLogger(config.chunk_log_path, config.chunk_log_queue_size)
-            if config.chunk_log_path
-            else None
-        )
 
     def _validate_window(self, start, size):
         if start < 0 or (size is not None and size <= 0):
@@ -100,42 +129,22 @@ class Session:
         if self.stop_and_go and start != 0:
             raise ValueError("stop-and-go requires action window start = 0")
 
-    def log_handshake(self, handshake):
-        """Append the handshake to handshake.jsonl beside the chunk log."""
-        if not self.config.chunk_log_path:
-            return
-        path = Path(self.config.chunk_log_path).expanduser().parent / "handshake.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        record = {
-            "timestamp_ns": self.clock(),
-            "socket": self.config.socket,
-            "takeover_mode": self.mode,
-            "reply": handshake.raw,
-        }
-        with path.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(record, separators=(",", ":")) + "\n")
-
-    def observe_plans(self, plans):
-        """Fold executor plans and receipts into the trajectory and the delay estimate."""
-        for plan in plans:
-            if not plan:
+    def observe_receipts(self, receipts):
+        """Fold executor receipts into the trajectory and the delay estimate."""
+        for receipt in receipts:
+            chunk_id, status = receipt.get("chunk_id"), receipt.get("status")
+            if status == "adopted":
+                self.timeline.adopt(
+                    chunk_id or "",
+                    receipt["plan_timestamps_ns"],
+                    receipt["plan_positions"],
+                )
+            if not chunk_id or status not in {"adopted", "rejected"}:
                 continue
-            if plan.get("positions") and plan.get("row_timestamps_ns"):
-                self.timeline.adopt(plan)
-            sample, status = plan.get("sample_chunk_id"), plan.get("execution_status")
-            if not sample or status not in {"adopted", "rejected"}:
-                continue
-            received = plan.get("received_timestamp_ns")
-            sent = self._awaiting_receipt.pop(sample, None)
+            received = receipt.get("received_timestamp_ns")
+            sent = self._awaiting_receipt.pop(chunk_id, None)
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
-            self.last_receipt = {
-                "chunk_id": sample,
-                "executor_received_timestamp_ns": received,
-                "adopted": status == "adopted",
-            }
-            if plan.get("rejection_reason"):
-                self.last_receipt["rejection_reason"] = plan["rejection_reason"]
 
     def prepare(self, generation, metadata, prompt, store, fields):
         """Decide reset, takeover and prior for one observation; no model or image work."""
@@ -143,7 +152,6 @@ class Session:
             self.generation = generation
             self.reset_pending = self.first = True
             self.last_end = self.trial_id = self.last_observation_ns = None
-            self.last_receipt = None
             self.timeline.clear()
             self._awaiting_receipt.clear()
         raw_start = metadata.get("action_window_start")
@@ -305,7 +313,7 @@ class Session:
         )
 
     def complete(self, context, reply, received_ns):
-        """Turn a current reply into the chunk for the executor and one log record."""
+        """Turn a current reply into the chunk for the executor and one record."""
         protocol.check_reply(reply, context.request_id)
         self.last_end = time.monotonic()
         self.prompt = context.prompt
@@ -319,20 +327,12 @@ class Session:
         rows = len(full)
 
         metadata = {
-            key: value
-            for key, value in context.metadata.items()
-            if key not in _LOG_ONLY_METADATA
+            key: context.metadata[key]
+            for key in _EXECUTOR_METADATA
+            if context.metadata.get(key) is not None
         }
-        metadata.update(
-            timestamp=received_ns,
-            generated_timestamp_ns=received_ns,
-            observation_timestamp_ns=context.observation_ns,
-            action_window_start=0,
-            action_window_size=0,
-            reset=bool(context.restart and rows),
-            action_time_scale=self.config.time_scale,
-        )
-        selected, row_times, model_interval = [], [], self.model_interval_ns
+        metadata["reset"] = bool(context.restart and rows)
+        selected, row_times, window_start = [], [], 0
         if rows:
             self.last_rows = self.card.horizon or rows
             reply_dt = reply.get("dt_ns")
@@ -342,8 +342,6 @@ class Session:
                 interval_ns=self.model_interval_ns,
                 time_scale=self.config.time_scale,
             )
-            if reply_dt is not None and rows > 1:
-                model_interval = int(reply_dt[1])
             chosen = timing.handoff(
                 context.mode,
                 offsets,
@@ -354,16 +352,8 @@ class Session:
             )
             row_times = chosen.row_timestamps_ns
             selected = full[chosen.start : chosen.start + len(row_times)]
-            metadata.update(
-                chunk_id=context.request_id,
-                action_window_start=chosen.start,
-                action_window_size=len(selected),
-                row_timestamps_ns=row_times,
-            )
-            if model_interval:
-                metadata["interval"] = model_interval
-            if reply_dt is None and self.execution_interval_ns is not None:
-                metadata["execution_interval_ns"] = self.execution_interval_ns
+            window_start = chosen.start
+            metadata.update(chunk_id=context.request_id, row_timestamps_ns=row_times)
             if chosen.takeover_timestamp_ns is not None:
                 metadata["takeover_timestamp_ns"] = chosen.takeover_timestamp_ns
                 metadata["max_lateness_ns"] = round(
@@ -377,65 +367,47 @@ class Session:
         if self.stop_and_go:
             metadata["inference_mode"] = "stop-and-go"
 
+        model_log = debug.get("log")
+        record = {
+            "chunk_id": context.request_id,
+            "sent_timestamp_ns": context.sent_ns,
+            "received_timestamp_ns": received_ns,
+            "prompt": context.prompt,
+            "observation_timestamp_ns": context.observation_ns,
+            "history_dt_ns": context.history_dt_ns,
+            "state_history_dt_ns": context.state_history_dt_ns,
+            "source_timestamps": _text(context.metadata.get("source_timestamps")),
+            "state_history_source_timestamps": _text(
+                context.metadata.get("state_history_source_timestamps")
+            ),
+            "params": _text(context.params),
+            "prior": context.prior,
+            "frozen": context.frozen,
+            "reset_reason": context.reset_reason,
+            "restart_reason": context.restart_reason,
+            "takeover_mode": context.mode,
+            "origin_timestamp_ns": context.origin_ns,
+            "takeover_timestamp_ns": metadata.get("takeover_timestamp_ns"),
+            "delay_estimate_ns": context.delay_estimate_ns,
+            "based_on_chunk_id": context.based_on_chunk_id,
+            "actions": full,
+            "window_start": window_start,
+            "row_timestamps_ns": row_times,
+            "model_log": _text(model_log),
+            "timing": _text(debug.get("timing") or {}),
+        }
         response = {
             "positions": selected,
-            "interval": model_interval,
             "metadata": metadata,
             "timing": dict(debug.get("timing") or {}),
+            "record": record,
+            "record_metadata": {
+                key: context.metadata[key]
+                for key in ("episode_attempt_id",)
+                if context.metadata.get(key) is not None
+            },
         }
         self.chunk_index += 1
-        if self.chunk_log is not None:
-            model_log = debug.get("log")
-            self.chunk_log.log(
-                {
-                    **(model_log if isinstance(model_log, dict) else {}),
-                    "schema": CHUNK_LOG_SCHEMA,
-                    "backend": self.card.name,
-                    "chunk_index": self.chunk_index,
-                    "chunk_id": context.request_id,
-                    "episode_number": metadata.get("episode_number"),
-                    "episode_attempt_id": metadata.get("episode_attempt_id"),
-                    "observation_timestamp": context.observation_ns,
-                    "prompt": self.prompt,
-                    "full_positions": full,
-                    "selected_positions": selected,
-                    "action_window": {
-                        "start": metadata["action_window_start"],
-                        "size": len(selected),
-                    },
-                    **response,
-                    "model_log": None if isinstance(model_log, dict) else model_log,
-                    "reset": context.reset,
-                    "reset_reason": context.reset_reason,
-                    "restart": context.restart,
-                    "restart_reason": context.restart_reason,
-                    "params": context.params,
-                    "prior": (
-                        None
-                        if context.prior is None
-                        else {"actions": context.prior, "frozen": context.frozen}
-                    ),
-                    "frozen": context.frozen,
-                    "takeover_mode": context.mode,
-                    "origin_timestamp_ns": context.origin_ns,
-                    "row_timestamps_ns": row_times,
-                    "takeover_timestamp_ns": metadata.get("takeover_timestamp_ns"),
-                    "sent_timestamp_ns": context.sent_ns,
-                    "received_timestamp_ns": received_ns,
-                    "generated_timestamp_ns": received_ns,
-                    "delay_estimate_ns": context.delay_estimate_ns,
-                    "model_interval_ns": model_interval,
-                    "history_dt_ns": context.history_dt_ns,
-                    "state_history_dt_ns": context.state_history_dt_ns,
-                    "source_timestamps": _decode(
-                        context.metadata.get("source_timestamps")
-                    ),
-                    "state_history_source_timestamps": _decode(
-                        context.metadata.get("state_history_source_timestamps")
-                    ),
-                    "previous_receipt": self.last_receipt,
-                }
-            )
         every = self.config.timing_log_every
         if every and self.chunk_index % every == 0:
             LOGGER.info(
@@ -457,11 +429,8 @@ class Session:
                 "sent_ns"
             ]
 
-    def close(self):
-        """Flush the chunk log."""
-        if self.chunk_log is not None:
-            self.chunk_log.close()
-
-
-def _decode(value):
-    return json.loads(value) if isinstance(value, str) and value else value
+def _text(value):
+    """JSON text for a free-form value; text from another node passes through as it is."""
+    if value is None or isinstance(value, str):
+        return value
+    return json.dumps(value, separators=(",", ":"))

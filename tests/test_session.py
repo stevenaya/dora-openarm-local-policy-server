@@ -4,11 +4,13 @@ import json
 
 import pytest
 
-from conftest import make_metadata, make_observation, plan_for
+import pyarrow as pa
+
+from conftest import make_metadata, make_observation, receipt_for
 from dora_openarm_local_policy_server import protocol
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel
-from dora_openarm_local_policy_server.session import Session
+from dora_openarm_local_policy_server.session import RECORD_TYPE, Session
 
 MS = 1_000_000
 STEP = 33_333_333  # 30 Hz
@@ -46,9 +48,9 @@ class Rig:
 
     def adopt(self, chunk_id, start_ns, value, rows=300, received_ns=None):
         """Report that the executor adopted ``chunk_id`` at ``start_ns`` on a 250 Hz grid."""
-        self.session.observe_plans(
+        self.session.observe_receipts(
             [
-                plan_for(
+                receipt_for(
                     chunk_id,
                     start_ns,
                     [[value + i * 0.001] * 16 for i in range(rows)],
@@ -74,8 +76,7 @@ def test_first_chunk_restarts_and_plays_on_arrival(ring):
     assert (
         "takeover_timestamp_ns" not in metadata and "based_on_chunk_id" not in metadata
     )
-    assert metadata["interval"] == STEP and metadata["execution_interval_ns"] == STEP
-    assert metadata["timestamp"] == metadata["generated_timestamp_ns"] == T0 + 50 * MS
+    assert action["record"]["received_timestamp_ns"] == T0 + 50 * MS
     assert len(action["positions"]) == 48
 
 
@@ -87,7 +88,7 @@ def test_aligned_is_the_default_without_prior(ring):
     context, action = rig.step(T0 + 80 * MS)
     assert rig.session.mode == "aligned" and context.wire["reset"] is False
     metadata = action["metadata"]
-    assert metadata["reset"] is False and metadata["action_window_start"] == 2
+    assert metadata["reset"] is False and action["record"]["window_start"] == 2
     assert (
         metadata["row_timestamps_ns"][0] == T0 + 80 * MS + 2 * STEP
     )  # origin + skipped rows
@@ -127,7 +128,7 @@ def test_timed_takeover_with_prior(ring):
     )
     times = metadata["row_timestamps_ns"]
     assert times[0] <= takeover < times[1] and times[0] == observation_ns + 2 * STEP
-    assert metadata["action_window_start"] == 2
+    assert action["record"]["window_start"] == 2
     # The stand-in model froze the prefix, so the handed-over rows continue the old trajectory.
     assert action["positions"][0][0] == pytest.approx(prior["actions"][2][0])
 
@@ -173,10 +174,6 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
     rig = Rig(ring, FakeModel(prior=True), time_scale=2.0, takeover_mode="aligned")
     first, action = rig.step(T0)
     assert action["metadata"]["row_timestamps_ns"][1] == 2 * STEP
-    assert (
-        action["metadata"]["interval"] == STEP
-        and action["metadata"]["action_time_scale"] == 2.0
-    )
     rig.adopt(first.request_id, T0 + 10 * MS, 0.0, rows=1000, received_ns=T0 + 10 * MS)
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 90 * MS)
@@ -210,7 +207,6 @@ def test_reply_dt_and_missing_timing(ring):
     rig = Rig(ring, FakeModel(reply_dt=True, horizon=3))
     _, action = rig.step(T0)
     assert action["metadata"]["row_timestamps_ns"] == [0, STEP, round(2e9 / 30)]
-    assert "execution_interval_ns" not in action["metadata"]
     context = rig.session.prepare(1, make_metadata(T0 + 1), "task", {}, [])
     with pytest.raises(ValueError, match="No action timing"):
         rig.session.complete(
@@ -260,57 +256,77 @@ def test_error_reply_and_wrong_id(ring):
         rig.session.complete(context, {"id": "other", "actions": []}, T0)
 
 
-def test_chunk_log_and_handshake_file(ring, tmp_path):
-    """Write one log record per reply with the added fields, and the handshake file."""
-    model = FakeModel(prior=True)
-    rig = Rig(ring, model, chunk_log_path=str(tmp_path / "run" / "chunk_log.jsonl"))
-    rig.session.log_handshake(protocol.parse_handshake(model.handshake()))
-    first, _ = rig.step(
-        T0, source_timestamps=json.dumps({"camera_ceiling": [T0 - 5 * MS]})
-    )
+def test_record_of_every_reply(ring):
+    """One record per reply, empty ones included: what was shown, decided and returned."""
+    rig = Rig(ring, FakeModel(prior=True))
+    sources = json.dumps({"camera_ceiling": [T0 - 5 * MS]})
+    first, one = rig.step(T0, source_timestamps=sources)
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     rig.now = T0 + 200 * MS
-    second, action = rig.step(T0 + 180 * MS)
-    assert (
-        "source_timestamps" not in action["metadata"]
-    )  # recorded, not passed downstream
+    second, two = rig.step(T0 + 180 * MS)
     empty = rig.session.prepare(1, make_metadata(T0 + 300 * MS), "task", {}, [])
-    rig.session.complete(
+    three = rig.session.complete(
         empty, {"id": empty.request_id, "actions": []}, rig.now + 5 * MS
     )
-    rig.session.close()
-    records = [
-        json.loads(line)
-        for line in (tmp_path / "run" / "chunk_log.jsonl").read_text().splitlines()
-    ]
-    assert [record["chunk_id"] for record in records] == [
-        first.request_id,
-        second.request_id,
-        empty.request_id,
-    ]
-    one, two, three = records
-    assert (
-        one["schema"] == "openarm_policy_chunk_v2"
-        and one["restart"]
-        and one["prior"] is None
-    )
-    assert one["source_timestamps"] == {"camera_ceiling": [T0 - 5 * MS]}
-    assert len(one["full_positions"]) == 48 and one["observation_timestamp"] == T0
-    assert two["prior"]["frozen"] == 3 and two["takeover_mode"] == "timed"
-    assert (
-        two["takeover_timestamp_ns"] == second.takeover_ns
-        and two["delay_estimate_ns"] == 60 * MS
-    )
-    assert two["previous_receipt"] == {
-        "chunk_id": first.request_id,
-        "executor_received_timestamp_ns": T0 + 60 * MS,
-        "adopted": True,
+
+    # Only what the executor reads goes downstream with the chunk.
+    assert set(one["metadata"]) == {
+        "episode_attempt_id",
+        "reset",
+        "chunk_id",
+        "row_timestamps_ns",
     }
-    assert (
-        two["sent_timestamp_ns"] == T0 + 200 * MS
-        and two["received_timestamp_ns"] == T0 + 250 * MS
+    assert set(two["metadata"]) - set(one["metadata"]) == {
+        "takeover_timestamp_ns",
+        "max_lateness_ns",
+        "based_on_chunk_id",
+    }
+    for action in (one, two, three):
+        assert action["record_metadata"] == {"episode_attempt_id": "attempt"}
+    # The record always fits the fixed table type, whatever is missing.
+    table = pa.array([one["record"], two["record"], three["record"]], type=RECORD_TYPE)
+    assert len(table.type) == 24
+    one, two, three = table.to_pylist()
+
+    assert one["chunk_id"] == first.request_id and one["observation_timestamp_ns"] == T0
+    assert one["restart_reason"] == "first chunk" and one["reset_reason"] == "request"
+    assert one["prior"] is None and one["takeover_timestamp_ns"] is None
+    assert one["source_timestamps"] == sources  # the observer's text, as it came
+    assert len(one["actions"]) == 48 and len(one["row_timestamps_ns"]) == 48
+    assert one["window_start"] == 0 and one["history_dt_ns"] == [0]
+    assert json.loads(one["params"]) == {} and "policy_ms" in json.loads(one["timing"])
+
+    assert two["takeover_mode"] == "timed" and two["frozen"] == 3
+    assert two["restart_reason"] is None and two["reset_reason"] is None
+    assert two["prior"] == second.prior and two["based_on_chunk_id"] == first.request_id
+    assert two["takeover_timestamp_ns"] == second.takeover_ns
+    assert two["delay_estimate_ns"] == 60 * MS
+    assert two["origin_timestamp_ns"] == T0 + 180 * MS
+    assert two["sent_timestamp_ns"] == T0 + 200 * MS
+    assert two["received_timestamp_ns"] == T0 + 250 * MS
+    # Rows handed to the executor: window_start and one time per row.
+    assert two["window_start"] == two["frozen"] - 1
+    assert len(two["row_timestamps_ns"]) == 48 - two["window_start"]
+    assert two["source_timestamps"] is None
+
+    assert three["chunk_id"] == empty.request_id
+    assert three["actions"] == [] and three["row_timestamps_ns"] == []
+
+
+def test_a_rejected_chunk_updates_the_delay_but_not_the_trajectory(ring):
+    """Only an adopted plan extends the trajectory the prior is cut from."""
+    rig = Rig(ring, FakeModel(prior=True))
+    first, _ = rig.step(T0)
+    rig.session.observe_receipts(
+        [
+            {
+                "chunk_id": first.request_id,
+                "status": "rejected",
+                "timestamp_ns": T0 + 70 * MS,
+                "received_timestamp_ns": T0 + 70 * MS,
+                "rejection_reason": "late beyond tolerance",
+            }
+        ]
     )
-    assert two["model_interval_ns"] == STEP and two["history_dt_ns"] == [0]
-    assert three["selected_positions"] == [] and three["row_timestamps_ns"] == []
-    shake = json.loads((tmp_path / "run" / "handshake.jsonl").read_text())
-    assert shake["reply"]["protocol"] == 3 and shake["takeover_mode"] == "timed"
+    assert rig.session.timeline.empty
+    assert rig.session.delay.value_ns == 70 * MS

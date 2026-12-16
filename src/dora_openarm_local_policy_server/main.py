@@ -31,9 +31,9 @@ from dora_openarm_local_policy_server.shm_ring import (
 )
 from dora_openarm_local_policy_server import config as node_config
 from dora_openarm_local_policy_server.protocol import check_reply, parse_handshake
-from dora_openarm_local_policy_server.session import Session
+from dora_openarm_local_policy_server.session import RECORD_TYPE, Session
 from dora_openarm_local_policy_server.execution import (
-    accept_execution_plan, fresh_observation, reset_execution, wait_for_execution,
+    accept_receipt, fresh_observation, reset_execution, wait_for_execution,
 )
 
 
@@ -155,6 +155,15 @@ def _send_actions(node, actions):
     return True
 
 
+def _send_record(node, actions):
+    """Publish what this request used and returned, one row for the recorder."""
+    node.send_output(
+        "record",
+        pa.array([actions["record"]], type=RECORD_TYPE),
+        dict(actions["record_metadata"]),
+    )
+
+
 def _print_local_timing(
     *,
     mode,
@@ -202,10 +211,12 @@ def _print_local_timing(
     )
 
 
-def _send_status(node, value, message=""):
-    node.send_output(
-        "status", pa.array([value]), {"timestamp": time.time_ns(), "message": message}
-    )
+def _send_status(node, value, message="", card=None):
+    metadata = {"timestamp": time.time_ns(), "message": message}
+    if card is not None:
+        # The model card as the model sent it, for whoever records the run.
+        metadata["model_card"] = json.dumps(card, separators=(",", ":"))
+    node.send_output("status", pa.array([value]), metadata)
 
 
 @contextlib.contextmanager
@@ -239,8 +250,6 @@ def _main_dora(sock, *, config, shm_writer):
     state = _new_prepare_state()
     state["timing_every"] = config.loop_timing_log_every
     stop_and_go = config.inference_mode == "stop-and-go"
-    session = None
-
     node = dora.Node()
     cond = threading.Condition()
     stopped = threading.Event()
@@ -252,7 +261,7 @@ def _main_dora(sock, *, config, shm_writer):
         "active": False,
         "ready": False,
         "generation": 0,
-        "plan_events": [],
+        "receipts": [],
         "attempt_id": None,
         "waiting_chunk": None,
         "stop_and_go": stop_and_go,
@@ -295,9 +304,9 @@ def _main_dora(sock, *, config, shm_writer):
                         cond.notify_all()
                     continue
 
-                if event_id == "execution_plan":
+                if event_id == "receipt":
                     with cond:
-                        accept_execution_plan(shared, event)
+                        accept_receipt(shared, event)
                         cond.notify_all()
                     continue
 
@@ -370,7 +379,6 @@ def _main_dora(sock, *, config, shm_writer):
             sock, config.socket, config.start_timeout_sec, stopped
         ) as (io, handshake):
             session = Session(config, handshake.card)
-            session.log_handshake(handshake)
             with cond:
                 if shared["error"] is not None:
                     raise shared["error"]
@@ -385,7 +393,7 @@ def _main_dora(sock, *, config, shm_writer):
                     flush=True,
                 )
                 shared["ready"] = True
-                _send_status(node, "ready")
+                _send_status(node, "ready", card=handshake.card.raw)
             _run_requests(node, io, cond, shared, stopped, session, infer_hz=config.infer_hz)
     except Exception as exc:
         error = shared["error"]
@@ -397,8 +405,6 @@ def _main_dora(sock, *, config, shm_writer):
     finally:
         stopped.set()
         reader.join()
-        if session is not None:
-            session.close()
 
 
 def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
@@ -424,10 +430,10 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             shared["latest"] = None
             shared["in_flight_resource"] = prepared.resource
             shared["retained_resources"][prepared.store["sequence"]] = prepared.resource
-            plans, shared["plan_events"] = shared["plan_events"], []
+            receipts, shared["receipts"] = shared["receipts"], []
         wait_done_ns = time.perf_counter_ns()
 
-        session.observe_plans(plans)
+        session.observe_receipts(receipts)
         context = session.prepare(
             prepared.generation, prepared.metadata, prepared.prompt, prepared.store, prepared.fields
         )
@@ -469,6 +475,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
                     wait_for_execution(shared, context.request_id)
                 if _send_actions(node, actions):
                     session.sent(actions)
+                _send_record(node, actions)
         loop_done_ns = time.perf_counter_ns()
 
         with cond:

@@ -8,7 +8,7 @@ import pyarrow as pa
 
 def reset_execution(state):
     """Forget the previous attempt's receipts, pending chunk and observation boundary."""
-    state.update(waiting_chunk=None, observation_after_ns=None, plan_events=[])
+    state.update(waiting_chunk=None, observation_after_ns=None, receipts=[])
 
 
 def fresh_observation(state, metadata):
@@ -23,38 +23,30 @@ def wait_for_execution(state, chunk_id):
         state["waiting_chunk"] = chunk_id
 
 
-def accept_execution_plan(state, event):
-    """Queue the executor's plan for the request thread and release a matching gate.
+def accept_receipt(state, event):
+    """Queue an executor receipt for the request thread and release a matching gate.
 
-    The executor publishes a plan and a receipt for every chunk. Asynchronous
-    inference continues once the waited chunk is adopted or rejected; a
-    stop-and-go chunk only on its terminal feedback.
+    The executor publishes a receipt for every chunk it adopts or rejects.
+    Asynchronous inference continues once the waited chunk is adopted or
+    rejected; a stop-and-go chunk only once it is completed or rejected.
     """
     attempt = event["metadata"].get("episode_attempt_id")
     if not state["active"] or attempt != state["attempt_id"]:
         return
     value = event["value"]
-    plan = value[0].as_py() if len(value) else None
-    if not plan:
+    receipt = value[0].as_py() if len(value) else None
+    if not receipt:
         return
-    state["plan_events"].append(plan)
+    state["receipts"].append(receipt)
     waiting = state.get("waiting_chunk")
-    if waiting is None or plan.get("sample_chunk_id") != waiting:
+    if waiting is None or receipt.get("chunk_id") != waiting:
         return
     if state.get("stop_and_go"):
-        status = plan.get("execution_status")
-        if status not in {"completed", "rejected"}:
+        if receipt.get("status") not in {"completed", "rejected"}:
             return
-        if status == "completed" and plan.get("chunk_id") != waiting:
-            return
-        field = (
-            "completed_timestamp_ns"
-            if status == "completed"
-            else "feedback_timestamp_ns"
-        )
-        if plan.get(field) is None:
+        if receipt.get("timestamp_ns") is None:
             return  # Never reuse a buffered observation without a completion boundary.
-        boundary = value[0][field].cast(pa.int64()).as_py()
+        boundary = value[0]["timestamp_ns"].cast(pa.int64()).as_py()
         state["observation_after_ns"] = boundary
         state["latest"] = None
     state["waiting_chunk"] = None

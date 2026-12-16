@@ -26,8 +26,6 @@ class Config(BaseModel):
     action_window_start: int = Field(0, ge=0)
     action_window_size: int | None = Field(None, gt=0)
     reset_gap: float | None = Field(1.0, ge=0)
-    chunk_log_path: str | None = None
-    chunk_log_queue_size: int = Field(0, ge=0)
     timing_log_every: int = Field(1, ge=0)
     loop_timing_log_every: int = Field(20, ge=0)
     prompt: str = ""

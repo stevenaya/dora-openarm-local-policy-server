@@ -2,15 +2,15 @@
 
 The node owns everything about execution: when the model is reset, when a new
 chunk takes over, which rows are handed to the executor, what the model is shown
-of the trajectory already being executed, chunk IDs and the JSONL log. The model
-only predicts: it returns its full chunk of absolute joint positions.
+of the trajectory already being executed, chunk IDs and the record of each
+request. The model only predicts: it returns its full chunk of absolute joint positions.
 
 | File | Role |
 | --- | --- |
 | `config.py` | settings, read once from the `POLICY_NODE` JSON variable |
 | `protocol.py` | handshake, model card, request and reply layout (protocol 3) |
 | `timing.py` | delay estimate, the stitched executor trajectory, row times |
-| `session.py` | reset, takeover, prior and window decisions; chunk log |
+| `session.py` | reset, takeover, prior and window decisions; the record |
 | `execution.py` | executor feedback and fresh-observation gates |
 | `shm_ring.py` | observation arrays in a shared-memory ring |
 | `main.py` | Dora inputs/outputs and the socket loop |
@@ -38,8 +38,6 @@ variables and no command-line options.
 | `action_window_start` | 0 | rows skipped in `aligned`/`immediate` mode |
 | `action_window_size` | null | rows handed over; null = the rest of the chunk |
 | `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
-| `chunk_log_path` | null | JSONL chunk log; `handshake.jsonl` is written beside it |
-| `chunk_log_queue_size` | 0 | 0 = unbounded |
 | `timing_log_every` | 1 | per-chunk console line; 0 = silent |
 | `loop_timing_log_every` | 20 | transport timing line; 0 = silent |
 
@@ -56,7 +54,9 @@ The node sends `{"ping": true}` and waits for
 ```
 
 Any other protocol number, a missing card, or `ready` other than true stops the
-node with an error status. The reply is appended to `handshake.jsonl`.
+node with an error status. Once ready, the node publishes the `ready` status with
+the card as JSON text in the metadata key `model_card`, for whoever records the
+run; the node itself writes no file.
 
 From the card the node reads `action.hz`, `action.horizon`, `action.origin_lag`,
 `capabilities.prior`, `observation.timestamp` and the `params` list.
@@ -157,17 +157,21 @@ first-chunk restart is used up only by actions that were actually published.
 | `reset` | drop the current trajectory first |
 | `based_on_chunk_id` | the plan the prior was sampled from |
 | `inference_mode` | `stop-and-go` only |
-| `interval`, `generated_timestamp_ns`, `observation_timestamp_ns`, `action_window_start`, `action_window_size`, `action_time_scale`, `execution_interval_ns` | for the record |
+| `episode_attempt_id` | the observation's, when it has one |
 
-`execution_plan` input: the executor publishes its plan and a receipt for every
-chunk (`chunk_id`, `positions`, `row_timestamps_ns`, `sample_chunk_id`,
-`execution_status`, `received_timestamp_ns`, …). The node stitches the plans
-into one trajectory for the prior and takes its delay samples from the receipts.
+Nothing else of the observation metadata is passed on.
+
+`receipt` input: the executor publishes one receipt per chunk event (`chunk_id`,
+`status`, `timestamp_ns`, `received_timestamp_ns`, and for an adoption the plan
+in `plan_timestamps_ns` and `plan_positions`). The node stitches the adopted
+plans into one trajectory for the prior and takes its delay samples from the
+`adopted` and `rejected` receipts. A receipt whose `episode_attempt_id` is not
+the node's current one is ignored.
 
 When the model takes a prior or in stop-and-go, the next request waits for the
 previous chunk's receipt. Asynchronous inference continues on `adopted` or
 `rejected`; stop-and-go continues only on `completed` (or `rejected`) and then
-requires an observation newer than that feedback. No timeout switches modes.
+requires an observation newer than that receipt's `timestamp_ns`. No timeout switches modes.
 
 ## Shared-memory ring
 
@@ -182,8 +186,42 @@ current row) is packed once as its own array; `state_history_delta_indices`,
 
 ## Recording
 
-One record per accepted reply goes to the chunk log (schema
-`openarm_policy_chunk_v2`): the full chunk, the rows handed over and their times,
-takeover mode and time, frozen count, the prior that was sent, reset and restart
-reasons, send/receive times, the delay estimate used, the previous chunk's
-receipt, per-row source times from the observer, and the model's `debug.log`.
+The node writes no file. For every accepted reply, empty ones included, it
+publishes one struct on the `record` output after the chunk went to the executor;
+the recorder stores it as one row of `tables/policy_requests.parquet`. A reply
+discarded as stale (Start, Stop or a task change arrived meanwhile) leaves no
+record. The message metadata carries the observation's `episode_attempt_id`.
+
+The struct has a fixed Arrow type (`session.RECORD_TYPE`); a value that does not
+apply is null.
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `chunk_id` | string | the request id |
+| `sent_timestamp_ns` | int64 | when the node sent the request |
+| `received_timestamp_ns` | int64 | when the node had the reply |
+| `prompt` | string | task text sent to the model |
+| `observation_timestamp_ns` | int64 | when the observer assembled the observation |
+| `history_dt_ns` | list of int64 | `obs.history.dt_ns` as sent |
+| `state_history_dt_ns` | list of int64 | `obs.state_history.dt_ns` as sent, if any |
+| `source_timestamps` | string | the observer's JSON text: source time of every camera frame and arm sample of each history row |
+| `state_history_source_timestamps` | string | the same for the state history |
+| `params` | string | JSON of the `params` sent |
+| `prior` | list of list of float64 | `prior.actions` as sent; null without a prior |
+| `frozen` | int64 | `prior.frozen` |
+| `reset_reason` | string | why `reset` was sent (`request`, `trial`, `prompt`, `idle`); null when it was not |
+| `restart_reason` | string | why the chunk was a restart; null when it was not |
+| `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
+| `origin_timestamp_ns` | int64 | time of row 0 |
+| `takeover_timestamp_ns` | int64 | `timed` only |
+| `delay_estimate_ns` | float64 | the estimate used for this request |
+| `based_on_chunk_id` | string | plan the prior was sampled from |
+| `actions` | list of list of float64 | the model's full reply |
+| `window_start` | int64 | first row handed to the executor |
+| `row_timestamps_ns` | list of int64 | time of each handed-over row; its length is the row count |
+| `model_log` | string | JSON of the model's `debug.log` |
+| `timing` | string | JSON of the model's `debug.timing` |
+
+The rows handed to the executor are `actions[window_start : window_start +
+len(row_timestamps_ns)]`. Executor receipts are recorded separately, from the
+executor's own output; join on `chunk_id`.

@@ -54,7 +54,7 @@ class Node:
                     "metadata": make_metadata(T0),
                 }
             )
-        elif name in {"actions"} or (name == "status" and values[0].as_py() == "error"):
+        elif name == "record" or (name == "status" and values[0].as_py() == "error"):
             self.events.put({"type": "STOP"})
 
 
@@ -107,7 +107,6 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         monkeypatch,
         tmp_path,
         lambda io: serve_connection(io, model),
-        chunk_log_path=str(tmp_path / "chunk_log.jsonl"),
         action_window_size=3,
     )
     assert error is None and [status for status, _ in statuses(node)] == [
@@ -140,10 +139,23 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         metadata["row_timestamps_ns"] == [0, 33333333, 66666666]
         and metadata["reset"] is True
     )
-    assert metadata["chunk_id"] == request["id"] and metadata["interval"] == 33333333
+    assert metadata["chunk_id"] == request["id"]
     assert all(value is not None for value in metadata.values())
-    shake = json.loads((tmp_path / "handshake.jsonl").read_text())
-    assert shake["reply"]["card"]["action"]["horizon"] == 5
+    # The reply is recorded once, after the chunk went to the executor.
+    assert [output[0] for output in node.outputs[-2:]] == ["actions", "record"]
+    _, record, metadata = node.outputs[-1]
+    assert record.type == bridge.RECORD_TYPE and len(record) == 1
+    assert metadata == {"episode_attempt_id": "attempt"}
+    (row,) = record.to_pylist()
+    assert row["chunk_id"] == request["id"] and row["observation_timestamp_ns"] == T0
+    assert len(row["actions"]) == 5 and len(row["row_timestamps_ns"]) == 3
+    # Whoever records the run gets the model card with the ready status.
+    ready = next(
+        metadata
+        for name, values, metadata in node.outputs
+        if name == "status" and values[0].as_py() == "ready"
+    )
+    assert json.loads(ready["model_card"])["action"]["horizon"] == 5
 
 
 def test_old_protocol_is_refused(monkeypatch, tmp_path):

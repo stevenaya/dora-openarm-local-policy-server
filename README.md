@@ -10,6 +10,8 @@ The model only predicts.
 - Settings come from the experiment file's `policy_node` section, passed whole
   as JSON in `POLICY_NODE`.
 - The node neither blends nor filters commands; that remains in the executor.
+- The node writes no file. Each reply is published on `record` for the recorder,
+  and the model card travels with the `ready` status.
 
 See [serving](docs/serving.md) for the settings, the message layout (protocol 3),
 takeover timing and the executor contract.
@@ -27,7 +29,7 @@ python src/dora_openarm_local_policy_server/fake_model.py --socket-path /dev/shm
 
 Set `policy_node.inference_mode: stop-and-go` (with `action_window_start: 0`).
 Every chunk is played from its first row on arrival, and the next request waits
-for the executor's `completed` feedback for the previous chunk and then for an
+for the executor's `completed` receipt of the previous chunk and then for an
 observation newer than it. No timeout switches back to asynchronous inference.
 
 ## License
