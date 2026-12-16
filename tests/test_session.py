@@ -74,15 +74,15 @@ def test_first_chunk_restarts_and_plays_on_arrival(ring):
     assert metadata["reset"] is True and metadata["chunk_id"] == context.request_id
     assert metadata["row_timestamps_ns"][:3] == [0, STEP, 2 * STEP]
     assert (
-        "takeover_timestamp_ns" not in metadata and "based_on_chunk_id" not in metadata
+        "takeover_deadline_ns" not in metadata and "based_on_chunk_id" not in metadata
     )
     assert action["record"]["received_timestamp_ns"] == T0 + 50 * MS
     assert len(action["positions"]) == 48
 
 
-def test_aligned_is_the_default_without_prior(ring):
-    """Place rows on the observation's clock when the model wants no prior."""
-    rig = Rig(ring, action_window_start=2, action_window_size=10)
+def test_aligned_rows_keep_their_own_times(ring):
+    """Place rows on the observation's clock and leave out the skipped ones."""
+    rig = Rig(ring, action_skip_ms=2 * STEP / 1e6, action_window_size=10)
     rig.step(T0)
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 80 * MS)
@@ -91,40 +91,44 @@ def test_aligned_is_the_default_without_prior(ring):
     assert metadata["reset"] is False and action["record"]["window_start"] == 2
     assert (
         metadata["row_timestamps_ns"][0] == T0 + 80 * MS + 2 * STEP
-    )  # origin + skipped rows
-    assert len(action["positions"]) == 10 and "takeover_timestamp_ns" not in metadata
+    )  # observation + skipped rows
+    # No receipt yet, so no delay estimate: nothing is expected and nothing can be late.
+    assert len(action["positions"]) == 10 and "takeover_deadline_ns" not in metadata
+    assert context.expected_ns is None
 
 
-def test_frozen_row_floor_moves_the_takeover_later(ring):
-    """A floor above the computed count freezes that many rows and takes over on that row."""
-    rig = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_min_frozen_rows=6)
+def test_skip_keeps_at_least_that_much_frozen(ring):
+    """A skip beyond the expected takeover freezes up to it and hands over from there."""
+    settings = {"rtc_margin_ms": 10, "rtc_max_lateness_ms": 40}
+    rig = Rig(ring, FakeModel(prior=True), action_skip_ms=200, **settings)
     first, _ = rig.step(T0)
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     rig.now = T0 + 200 * MS
     observation_ns = T0 + 180 * MS
     context, action = rig.step(observation_ns)
-    # The delay estimate alone gives 3 rows and a takeover 90 ms after row 0.
-    takeover = observation_ns + 6 * STEP
+    # The delay estimate alone expects the takeover 90 ms after the observation: 3 rows.
+    assert context.expected_ns == rig.now + 70 * MS
     assert context.frozen == context.wire["prior"]["frozen"] == 6
-    assert context.takeover_ns == action["metadata"]["takeover_timestamp_ns"] == takeover
-    assert action["metadata"]["row_timestamps_ns"][0] == takeover
+    first_row = observation_ns + 6 * STEP
+    assert action["metadata"]["row_timestamps_ns"][0] == first_row
     assert action["record"]["window_start"] == 6
-    # A floor below the computed count changes nothing.
-    low = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_min_frozen_rows=2)
+    # The executor waits for that row, so lateness counts from it.
+    assert action["metadata"]["takeover_deadline_ns"] == first_row + 40 * MS
+    # A skip short of the expected takeover only leaves its rows out.
+    low = Rig(ring, FakeModel(prior=True), action_skip_ms=66, **settings)
     first, _ = low.step(T0)
     low.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     low.now = T0 + 200 * MS
-    context, _ = low.step(observation_ns)
-    assert context.frozen == 3 and context.takeover_ns == low.now + 70 * MS
-    with pytest.raises(ValueError, match="needs timed takeover"):
-        Rig(ring, FakeModel(prior=True), takeover_mode="aligned", rtc_min_frozen_rows=6)
+    context, action = low.step(observation_ns)
+    assert context.frozen == 3 and action["record"]["window_start"] == 2
+    assert action["metadata"]["takeover_deadline_ns"] == low.now + 70 * MS + 40 * MS
 
 
-def test_timed_takeover_with_prior(ring):
-    """Compute takeover and frozen rows, send the prior and hand over from the takeover row."""
+def test_expected_takeover_with_prior(ring):
+    """Expect the takeover, freeze the rows before it and tell the executor the deadline."""
     rig = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_max_lateness_ms=40)
     first, _ = rig.step(T0)
-    assert rig.session.mode == "timed" and rig.session.gated
+    assert rig.session.mode == "aligned" and rig.session.gated
     # The executor received the first chunk 60 ms after it was requested and adopted it.
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     assert rig.session.delay.value_ns == 60 * MS
@@ -133,7 +137,7 @@ def test_timed_takeover_with_prior(ring):
     context, action = rig.step(observation_ns)
     takeover = rig.now + 60 * MS + 10 * MS
     frozen = -(-(takeover - observation_ns) // STEP)
-    assert context.takeover_ns == takeover and context.frozen == frozen == 3
+    assert context.expected_ns == takeover and context.frozen == frozen == 3
     prior = context.wire["prior"]
     # Only the rows the old trajectory covers: it ends 1076 ms after row 0, so 33 rows, not 48.
     assert (
@@ -144,18 +148,15 @@ def test_timed_takeover_with_prior(ring):
     # Row 0 of the prior is the old trajectory at the observation time.
     assert prior["actions"][0][0] == pytest.approx(1.0 + 0.001 * 30, abs=1e-4)
     metadata = action["metadata"]
-    assert (
-        metadata["takeover_timestamp_ns"] == takeover
-        and metadata["max_lateness_ns"] == 40 * MS
-    )
+    assert metadata["takeover_deadline_ns"] == takeover + 40 * MS
     assert (
         metadata["based_on_chunk_id"] == first.request_id and metadata["reset"] is False
     )
-    times = metadata["row_timestamps_ns"]
-    assert times[0] <= takeover < times[1] and times[0] == observation_ns + 2 * STEP
-    assert action["record"]["window_start"] == 2
-    # The stand-in model froze the prefix, so the handed-over rows continue the old trajectory.
-    assert action["positions"][0][0] == pytest.approx(prior["actions"][2][0])
+    # The whole chunk is handed over; the executor takes over on arrival and skips the past.
+    assert metadata["row_timestamps_ns"][0] == observation_ns
+    assert action["record"]["window_start"] == 0 and len(action["positions"]) == 48
+    # The stand-in model froze the prefix, so those rows are the old trajectory.
+    assert action["positions"][2][0] == pytest.approx(prior["actions"][2][0])
 
 
 def test_prior_restarts_when_old_trajectory_runs_out_or_is_all_frozen(ring):
@@ -213,8 +214,8 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
         == 2 * STEP
     )
     assert (
-        "takeover_timestamp_ns" not in action["metadata"]
-    )  # prior does not force timed takeover
+        "takeover_deadline_ns" not in action["metadata"]
+    )  # no tolerance set: never rejected
 
 
 def test_delay_bias_moves_row_zero_back(ring):
@@ -236,14 +237,14 @@ def test_card_offset_moves_every_row(ring):
     observation_ns = T0 + 180 * MS
     context, action = rig.step(observation_ns)
     # Rows lie at 213, 247, 280 ms...; the takeover at 270 ms leaves two of them before it.
-    assert context.takeover_ns == T0 + 270 * MS and context.frozen == 2
+    assert context.expected_ns == T0 + 270 * MS and context.frozen == 2
     prior = context.wire["prior"]
     # The prior's row 0 is the old trajectory one interval after the observation.
     assert prior["actions"][0][0] == pytest.approx(
         1.0 + 0.001 * (120 * MS + STEP) / (4 * MS), abs=1e-4
     )
-    assert action["metadata"]["row_timestamps_ns"][0] == observation_ns + 2 * STEP
-    assert action["record"]["window_start"] == 1
+    assert action["metadata"]["row_timestamps_ns"][0] == observation_ns + STEP
+    assert action["record"]["window_start"] == 0
     assert action["record"]["action_timestamps_ns"][0] == observation_ns + STEP
 
     early = Rig(ring, FakeModel(offset=-1.5), takeover_mode="aligned")
@@ -266,14 +267,13 @@ def test_card_row_times_need_not_be_even(ring):
     observation_ns = T0 + 90 * MS
     context, action = rig.step(observation_ns)
     # Takeover at 170 ms = 80 ms after the observation: rows at 10, 30 and 70 ms are frozen.
-    assert context.takeover_ns == T0 + 170 * MS and context.frozen == 3
+    assert context.expected_ns == T0 + 170 * MS and context.frozen == 3
     rows = [row[0] for row in context.wire["prior"]["actions"]]
     assert rows == pytest.approx(
         [1.0 + 0.001 * (30 * MS + offset) / (4 * MS) for offset in offsets], abs=1e-4
     )
     assert action["metadata"]["row_timestamps_ns"] == [
-        observation_ns + 70 * MS,
-        observation_ns + 150 * MS,
+        observation_ns + offset for offset in offsets
     ]
 
 
@@ -347,7 +347,7 @@ def test_error_reply_and_wrong_id(ring):
 
 def test_record_of_every_reply(ring):
     """One record per reply, empty ones included: what was shown, decided and returned."""
-    rig = Rig(ring, FakeModel(prior=True))
+    rig = Rig(ring, FakeModel(prior=True), rtc_max_lateness_ms=50)
     sources = json.dumps({"camera_ceiling": [T0 - 5 * MS]})
     first, one = rig.step(T0, source_timestamps=sources)
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
@@ -366,20 +366,19 @@ def test_record_of_every_reply(ring):
         "row_timestamps_ns",
     }
     assert set(two["metadata"]) - set(one["metadata"]) == {
-        "takeover_timestamp_ns",
-        "max_lateness_ns",
+        "takeover_deadline_ns",
         "based_on_chunk_id",
     }
     for action in (one, two, three):
         assert action["record_metadata"] == {"episode_attempt_id": "attempt"}
     # The record always fits the fixed table type, whatever is missing.
     table = pa.array([one["record"], two["record"], three["record"]], type=RECORD_TYPE)
-    assert len(table.type) == 24
+    assert len(table.type) == 25
     one, two, three = table.to_pylist()
 
     assert one["chunk_id"] == first.request_id and one["observation_timestamp_ns"] == T0
     assert one["restart_reason"] == "first chunk" and one["reset_reason"] == "request"
-    assert one["prior"] is None and one["takeover_timestamp_ns"] is None
+    assert one["prior"] is None and one["expected_takeover_timestamp_ns"] is None
     assert one["source_timestamps"] == sources  # the observer's text, as it came
     assert len(one["actions"]) == 48 and one["window_rows"] == 48
     # Played from arrival, yet the record keeps every row's own time.
@@ -387,17 +386,17 @@ def test_record_of_every_reply(ring):
     assert one["window_start"] == 0 and one["history_dt_ns"] == [0]
     assert json.loads(one["params"]) == {} and "policy_ms" in json.loads(one["timing"])
 
-    assert two["takeover_mode"] == "timed" and two["frozen"] == 3
+    assert two["takeover_mode"] == "aligned" and two["frozen"] == 3
     assert two["restart_reason"] is None and two["reset_reason"] is None
     assert two["prior"] == second.prior and two["based_on_chunk_id"] == first.request_id
-    assert two["takeover_timestamp_ns"] == second.takeover_ns
+    assert two["expected_takeover_timestamp_ns"] == second.expected_ns
+    assert two["takeover_deadline_ns"] == second.expected_ns + 50 * MS
     assert two["delay_estimate_ns"] == 60 * MS
     assert two["action_timestamps_ns"] == [T0 + 180 * MS + i * STEP for i in range(48)]
     assert two["sent_timestamp_ns"] == T0 + 200 * MS
     assert two["received_timestamp_ns"] == T0 + 250 * MS
     # Rows handed to the executor: where they start and how many.
-    assert two["window_start"] == two["frozen"] - 1
-    assert two["window_rows"] == 48 - two["window_start"]
+    assert two["window_start"] == 0 and two["window_rows"] == 48
     assert two["source_timestamps"] is None
 
     assert three["chunk_id"] == empty.request_id

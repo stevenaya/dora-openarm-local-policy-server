@@ -42,7 +42,8 @@ RECORD_TYPE = pa.struct(
         # What the node decided.
         ("restart_reason", pa.string()),
         ("takeover_mode", pa.string()),
-        ("takeover_timestamp_ns", pa.int64()),
+        ("expected_takeover_timestamp_ns", pa.int64()),
+        ("takeover_deadline_ns", pa.int64()),
         ("delay_estimate_ns", pa.float64()),
         ("based_on_chunk_id", pa.string()),
         # What came back and what was handed to the executor.
@@ -54,6 +55,8 @@ RECORD_TYPE = pa.struct(
         ("timing", pa.string()),
     ]
 )
+# A row this close before the skip boundary counts as on it.
+_SKIP_SLACK_NS = 1_000
 # What the executor reads from a chunk; nothing else of the observation
 # metadata is passed downstream.
 _EXECUTOR_METADATA = ("episode_attempt_id",)
@@ -75,14 +78,14 @@ class RequestContext:
     mode: str
     observation_ns: int
     origin_ns: int
-    takeover_ns: int | None
+    expected_ns: int | None
     frozen: int
     prior: list | None
     based_on_chunk_id: str | None
     params: dict
     sent_ns: int
     delay_estimate_ns: float | None
-    window_start: int
+    start_ns: int | None
     window_size: int | None
     history_dt_ns: list
     state_history_dt_ns: list | None
@@ -97,11 +100,7 @@ class Session:
         self.stop_and_go = config.inference_mode == "stop-and-go"
         # Wait for the executor's receipt of the previous chunk before the next request.
         self.gated = self.stop_and_go or card.wants_prior
-        self.mode = (
-            "immediate"
-            if self.stop_and_go
-            else config.takeover_mode or ("timed" if card.wants_prior else "aligned")
-        )
+        self.mode = "immediate" if self.stop_and_go else config.takeover_mode
         declared = timing.declared_offsets_ns(
             hz=card.action_hz, offset=card.offset, horizon=card.horizon, dt_ns=card.dt_ns
         )
@@ -110,15 +109,8 @@ class Session:
         self.offsets_ns = (
             None if declared is None else timing.scaled(declared, config.time_scale)
         )
-        if config.rtc_min_frozen_rows and (
-            self.mode != "timed" or self.offsets_ns is None
-        ):
-            raise ValueError(
-                "rtc_min_frozen_rows needs timed takeover and a model whose card declares "
-                "its action times"
-            )
         self.prompt = config.prompt
-        self.window_start = config.action_window_start
+        self.skip_ms = config.action_skip_ms
         self.window_size = config.action_window_size
         self.generation = None
         self.reset_pending = self.first = True
@@ -129,11 +121,11 @@ class Session:
         self.timeline = timing.Timeline()
         self._awaiting_receipt = {}
 
-    def _validate_window(self, start, size):
-        if start < 0 or (size is not None and size <= 0):
-            raise ValueError("Action window requires start >= 0 and size > 0 (or None)")
-        if self.stop_and_go and start != 0:
-            raise ValueError("stop-and-go requires action window start = 0")
+    def _validate_window(self, skip_ms, size):
+        if not 0 <= skip_ms < float("inf") or (size is not None and size <= 0):
+            raise ValueError("Action window requires skip >= 0 and size > 0 (or None)")
+        if self.stop_and_go and skip_ms != 0:
+            raise ValueError("stop-and-go requires action_skip_ms = 0")
 
     def observe_receipts(self, receipts):
         """Fold executor receipts into the trajectory and the delay estimate."""
@@ -160,12 +152,12 @@ class Session:
             self.last_end = self.trial_id = self.last_observation_ns = None
             self.timeline.clear()
             self._awaiting_receipt.clear()
-        raw_start = metadata.get("action_window_start")
-        start = self.window_start if raw_start is None else int(raw_start)
+        raw_skip = metadata.get("action_skip_ms")
+        skip_ms = self.skip_ms if raw_skip is None else float(raw_skip)
         size = metadata.get("action_window_size", self.window_size)
         size = None if size is None else int(size)
-        self._validate_window(start, size)
-        self.window_start, self.window_size = start, size
+        self._validate_window(skip_ms, size)
+        self.skip_ms, self.window_size = skip_ms, size
         prompt = prompt or self.prompt
         trial = metadata.get("inference_trial_id", self.trial_id)
 
@@ -200,15 +192,16 @@ class Session:
         )
         # ``origin`` is the instant the rows' offsets count from: the observation time,
         # unless the card's lag or the bias setting moves it.
-        origin, takeover, frozen, prior, based_on, arrival, times = (
+        origin, expected, start_ns, frozen, prior, based_on, times = (
             observation_ns,
+            None,
             None,
             0,
             None,
             None,
             None,
-            None,
         )
+        arrival = sent_ns + round(estimate or 0)
         if not restart:
             if self.card.origin_lag and self.last_observation_ns is not None:
                 origin -= round(
@@ -217,31 +210,23 @@ class Session:
             origin -= round(self.config.rtc_delay_bias_ms * 1e6)
             if self.offsets_ns is not None:
                 times = [origin + offset for offset in self.offsets_ns]
-            if self.mode == "timed":
-                if estimate is None:
-                    restart, restart_reason = True, "no delay estimate yet"
-                else:
-                    # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
-                    takeover = sent_ns + round(
-                        estimate + self.config.rtc_margin_ms * 1e6
-                    )
-                    arrival = takeover
-                    if times is not None:
-                        frozen = timing.rows_before(times, takeover)
-                        floor = self.config.rtc_min_frozen_rows
-                        if frozen < floor:
-                            # Take over later, exactly on the first row that is not frozen.
-                            frozen = floor
-                            if floor < len(times):
-                                takeover = arrival = times[floor]
-            else:
-                arrival = sent_ns + round(estimate or 0)
-                if self.mode == "immediate":
-                    frozen = self.window_start
-                elif times is not None:
-                    frozen = timing.rows_before(times, arrival)
+            if self.skip_ms:
+                # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
+                start_ns = observation_ns + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
+            if self.mode == "aligned" and estimate is not None:
+                # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
+                expected = arrival = sent_ns + round(
+                    estimate + self.config.rtc_margin_ms * 1e6
+                )
+            # The chunk starts to be executed at the later of the two; the rows before
+            # that are what the model is told to keep.
+            earliest = max((value for value in (expected, start_ns) if value is not None), default=None)
+            if times is not None and earliest is not None:
+                frozen = timing.rows_before(times, earliest)
         if not restart and self.card.wants_prior:
-            if self.timeline.empty or self.timeline.end_ns < arrival:
+            if self.mode == "aligned" and estimate is None:
+                restart, restart_reason = True, "no delay estimate yet"
+            elif self.timeline.empty or self.timeline.end_ns < arrival:
                 restart, restart_reason = (
                     True,
                     "old trajectory ends before the new chunk arrives",
@@ -258,8 +243,9 @@ class Session:
                 else:
                     prior, based_on = sampled.tolist(), self.timeline.chunk_id
         if restart:
-            origin, takeover, frozen, prior, based_on = (
+            origin, expected, start_ns, frozen, prior, based_on = (
                 observation_ns,
+                None,
                 None,
                 0,
                 None,
@@ -314,14 +300,14 @@ class Session:
             mode="immediate" if restart else self.mode,
             observation_ns=observation_ns,
             origin_ns=origin,
-            takeover_ns=takeover,
+            expected_ns=expected,
             frozen=frozen,
             prior=prior,
             based_on_chunk_id=based_on,
             params=params,
             sent_ns=sent_ns,
             delay_estimate_ns=estimate,
-            window_start=0 if restart else self.window_start,
+            start_ns=start_ns,
             window_size=self.window_size,
             history_dt_ns=history,
             state_history_dt_ns=state_history,
@@ -355,19 +341,20 @@ class Session:
                 context.mode,
                 offsets,
                 origin_ns=context.origin_ns,
-                takeover_ns=context.takeover_ns,
-                window_start=context.window_start,
+                start_ns=context.start_ns,
+                expected_ns=context.expected_ns,
                 window_size=context.window_size,
             )
             row_times = chosen.row_timestamps_ns
             selected = full[chosen.start : chosen.start + len(row_times)]
             window_start = chosen.start
             metadata.update(chunk_id=context.request_id, row_timestamps_ns=row_times)
-            if chosen.takeover_timestamp_ns is not None:
-                metadata["takeover_timestamp_ns"] = chosen.takeover_timestamp_ns
-                metadata["max_lateness_ns"] = round(
-                    self.config.rtc_max_lateness_ms * 1e6
-                )
+            lateness = self.config.rtc_max_lateness_ms
+            if context.expected_ns is not None and lateness is not None:
+                # The executor adopts no earlier than the first row's time.
+                metadata["takeover_deadline_ns"] = max(
+                    context.expected_ns, row_times[0]
+                ) + round(lateness * 1e6)
             if context.based_on_chunk_id is not None:
                 metadata["based_on_chunk_id"] = context.based_on_chunk_id
         else:
@@ -395,7 +382,8 @@ class Session:
             "reset_reason": context.reset_reason,
             "restart_reason": context.restart_reason,
             "takeover_mode": context.mode,
-            "takeover_timestamp_ns": metadata.get("takeover_timestamp_ns"),
+            "expected_takeover_timestamp_ns": context.expected_ns,
+            "takeover_deadline_ns": metadata.get("takeover_deadline_ns"),
             "delay_estimate_ns": context.delay_estimate_ns,
             "based_on_chunk_id": context.based_on_chunk_id,
             "actions": full,

@@ -27,7 +27,7 @@ python src/dora_openarm_local_policy_server/fake_model.py --socket-path /dev/shm
 
 ## Stop-and-go
 
-Set `policy_node.inference_mode: stop-and-go` (with `action_window_start: 0`).
+Set `policy_node.inference_mode: stop-and-go` (with `action_skip_ms: 0`).
 Every chunk is played from its first row on arrival, and the next request waits
 for the executor's `completed` receipt of the previous chunk and then for an
 observation newer than it. No timeout switches back to asynchronous inference.

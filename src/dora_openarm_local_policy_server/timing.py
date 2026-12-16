@@ -145,29 +145,29 @@ class Handoff:
 
     start: int  # first row handed over
     row_timestamps_ns: list  # one per handed-over row
-    takeover_timestamp_ns: int | None = None
 
 
 def handoff(
-    mode, offsets_ns, *, origin_ns, takeover_ns=None, window_start=0, window_size=None
+    mode, offsets_ns, *, origin_ns, start_ns=None, expected_ns=None, window_size=None
 ):
     """Select the rows to hand over and give each its time.
 
-    - ``timed``: absolute times; the first row is the last one at or before the
-      takeover instant, which is passed on unrounded.
-    - ``aligned``: absolute times counted from the origin; the executor switches
-      on arrival and skips what is already past.
+    Rows meant for before ``start_ns`` are left out. ``window_size`` bounds the
+    rows that follow the one in force at the expected takeover (``expected_ns``),
+    or the first row handed over when no takeover is expected.
+
+    - ``aligned``: absolute times; the executor takes over on arrival, or at the
+      first row's time when that is still ahead, and skips what is already past.
     - ``immediate``: times from 0; the executor plays from the first row on arrival.
     """
     rows = len(offsets_ns)
-    if mode == "timed":
-        absolute = [origin_ns + offset for offset in offsets_ns]
-        start = max(0, int(np.searchsorted(absolute, takeover_ns, side="right")) - 1)
-    else:
-        start = min(int(window_start), rows - 1)
-    end = rows if window_size is None else min(rows, start + int(window_size))
+    absolute = [origin_ns + offset for offset in offsets_ns]
+    start = 0 if start_ns is None else min(rows_before(absolute, start_ns), rows - 1)
+    first = start
+    if mode == "aligned" and expected_ns is not None:
+        first = max(start, int(np.searchsorted(absolute, expected_ns, side="right")) - 1)
+    end = rows if window_size is None else min(rows, first + int(window_size))
     if mode == "immediate":
         base = offsets_ns[start]
         return Handoff(start, [offset - base for offset in offsets_ns[start:end]])
-    times = [origin_ns + offset for offset in offsets_ns[start:end]]
-    return Handoff(start, times, int(takeover_ns) if mode == "timed" else None)
+    return Handoff(start, absolute[start:end])

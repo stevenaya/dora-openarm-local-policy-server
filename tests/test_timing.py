@@ -1,6 +1,5 @@
 """Delay estimate, stitched trajectory and row times."""
 
-import numpy as np
 import pytest
 
 from dora_openarm_local_policy_server import timing
@@ -83,23 +82,24 @@ def test_rows_before_counts_the_rows_that_will_not_be_executed():
 
 
 def test_handoff_modes():
-    """Select rows and times for timed, aligned and immediate hand-over."""
+    """Select rows and times for aligned and immediate hand-over."""
     offsets = [0, 10, 20, 30, 40]
-    timed = timing.handoff(
-        "timed", offsets, origin_ns=1000, takeover_ns=1025, window_size=2
+    whole = timing.handoff("aligned", offsets, origin_ns=1000)
+    assert whole.start == 0 and whole.row_timestamps_ns == [1000, 1010, 1020, 1030, 1040]
+    # Rows meant for before ``start_ns`` are left out.
+    skipped = timing.handoff("aligned", offsets, origin_ns=1000, start_ns=1010)
+    assert skipped.start == 1 and skipped.row_timestamps_ns == [1010, 1020, 1030, 1040]
+    # The size counts from the row in force at the expected takeover, not from row 0.
+    sized = timing.handoff(
+        "aligned", offsets, origin_ns=1000, expected_ns=1025, window_size=2
     )
-    assert timed.start == 2 and timed.row_timestamps_ns == [1020, 1030]
-    assert timed.takeover_timestamp_ns == 1025  # passed on unrounded
-    aligned = timing.handoff("aligned", offsets, origin_ns=1000, window_start=1)
-    assert aligned.start == 1 and aligned.row_timestamps_ns == [1010, 1020, 1030, 1040]
-    assert aligned.takeover_timestamp_ns is None
-    now = timing.handoff("immediate", offsets, origin_ns=1000, window_start=3)
-    assert (
-        now.start == 3
-        and now.row_timestamps_ns == [0, 10]
-        and now.takeover_timestamp_ns is None
+    assert sized.start == 0 and sized.row_timestamps_ns == [1000, 1010, 1020, 1030]
+    unexpected = timing.handoff("aligned", offsets, origin_ns=1000, window_size=2)
+    assert unexpected.row_timestamps_ns == [1000, 1010]
+    now = timing.handoff(
+        "immediate", offsets, origin_ns=1000, start_ns=1030, expected_ns=1035
     )
-    late = timing.handoff("timed", offsets, origin_ns=1000, takeover_ns=5000)
+    assert now.start == 3 and now.row_timestamps_ns == [0, 10]
+    # A boundary past the chunk still hands over its last row.
+    late = timing.handoff("aligned", offsets, origin_ns=1000, start_ns=5000)
     assert late.start == 4 and late.row_timestamps_ns == [1040]
-    early = timing.handoff("timed", offsets, origin_ns=1000, takeover_ns=900)
-    assert early.start == 0 and np.all(np.diff(early.row_timestamps_ns) > 0)

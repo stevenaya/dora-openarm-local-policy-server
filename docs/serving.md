@@ -31,13 +31,12 @@ variables and no command-line options.
 | `infer_hz` | 10 | upper bound on request rate |
 | `prompt` | `""` | used when the observation carries no prompt |
 | `time_scale` | 1.0 | execution interval = model interval × this |
-| `takeover_mode` | by card | `timed`, `aligned` or `immediate` |
-| `rtc_margin_ms` | 10 | added to the delay estimate for the takeover time |
-| `rtc_max_lateness_ms` | 50 | how late a timed chunk may arrive and still be adopted |
+| `takeover_mode` | `aligned` | `aligned`: every row at its own time; `immediate`: played from arrival |
+| `rtc_margin_ms` | 10 | added to the delay estimate for the expected takeover |
+| `rtc_max_lateness_ms` | null | a chunk taking over later than this after the expected takeover is rejected; null = never |
 | `rtc_delay_bias_ms` | 0 | moves row 0 earlier than the observation time |
-| `rtc_min_frozen_rows` | 0 | `timed` only: least number of frozen rows |
-| `action_window_start` | 0 | rows skipped in `aligned`/`immediate` mode |
-| `action_window_size` | null | rows handed over; null = the rest of the chunk |
+| `action_skip_ms` | 0 | rows meant for earlier than this long after the observation are not executed |
+| `action_window_size` | null | rows to execute; null = the rest of the chunk |
 | `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
 | `timing_log_every` | 1 | per-chunk console line; 0 = silent |
 | `loop_timing_log_every` | 20 | transport timing line; 0 = silent |
@@ -143,21 +142,34 @@ are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or `dt_ns[i]`). The
 origin is the observation time, moved back by `origin_lag × (time since the
 previous observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
 
-| Mode | When the chunk takes over | Rows handed to the executor |
-| --- | --- | --- |
-| `timed` | at `send time + delay estimate + rtc_margin_ms` | from the last row at or before that time |
-| `aligned` | when it arrives | from `action_window_start`, each at its own time |
-| `immediate` | when it arrives | from `action_window_start`, played from the first row |
+The same steps apply to every chunk that is not a restart, whether or not the
+model takes a prior:
 
-The default is `timed` when the model asks for a prior and `aligned` otherwise;
-stop-and-go is always `immediate`. `frozen` is the number of rows whose time lies
-before the takeover.
+1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`. It is a
+   prediction of when the executor will have the chunk, not an appointment.
+2. *Skip boundary* = `observation time + action_skip_ms` (compared to the
+   microsecond, so 100 ms skips exactly three rows at 30 Hz). Rows before it are
+   not handed over.
+3. `frozen` = the number of rows whose time lies before the later of the two.
+   A model that asks for a prior is told this number; it is the first row the
+   executor can still act on.
+4. The chunk goes to the executor from the skip boundary on, every row with its
+   own time. The executor takes over when the chunk arrives, or at the first
+   handed-over row's time when that is still ahead, and skips rows already past.
+5. With `rtc_max_lateness_ms`, the executor is also given
+   `takeover_deadline_ns` = `max(expected takeover, first handed-over row) +
+   rtc_max_lateness_ms` and rejects a chunk it would adopt later than that.
 
-`rtc_min_frozen_rows` is a floor on that number in `timed` mode. When the delay
-estimate gives fewer rows, the takeover moves later, to the time of row `floor`,
-so that the chunk is handed over from that row and the model is told the same
-number. It never moves the takeover earlier. The node refuses to start with this
-setting in another mode or with a model whose card declares no row times.
+Arriving early changes nothing for a model that keeps its frozen rows: up to the
+expected takeover the new chunk is the trajectory already being executed.
+
+`action_window_size` counts from the row in force at the expected takeover (from
+the first handed-over row when there is no delay estimate yet), so the rows that
+are past on arrival do not shorten what is left to execute.
+
+With `takeover_mode: immediate` (always in stop-and-go) the rows before the skip
+boundary are dropped and the rest is played from the first row on arrival;
+`frozen` is the number of dropped rows and there is no deadline.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then
@@ -165,8 +177,9 @@ node sent when nothing was handed over). The estimate is the first sample, then
 
 A chunk is a *restart* — no prior, played from its first row on arrival, executor
 told to drop its trajectory — when it is the first of an episode or trial, in
-stop-and-go, when `timed` has no delay estimate yet, when the executor's
-trajectory ends before the new chunk would arrive, when the frozen rows would
+stop-and-go, when the model asks for a prior and there is no delay estimate yet,
+when the executor's trajectory ends before the new chunk would arrive, when the
+frozen rows would
 cover the whole horizon, or when row 0 lies outside the known trajectory. The
 first-chunk restart is used up only by actions that were actually published.
 
@@ -178,7 +191,7 @@ first-chunk restart is used up only by actions that were actually published.
 | --- | --- |
 | `chunk_id` | the request id |
 | `row_timestamps_ns` | one time per row; starting at 0 = play from arrival |
-| `takeover_timestamp_ns`, `max_lateness_ns` | `timed` only |
+| `takeover_deadline_ns` | reject when adopted later; only with `rtc_max_lateness_ms` and a delay estimate |
 | `reset` | drop the current trajectory first |
 | `based_on_chunk_id` | the plan the prior was sampled from |
 | `inference_mode` | `stop-and-go` only |
@@ -237,7 +250,8 @@ apply is null.
 | `reset_reason` | string | why `reset` was sent (`request`, `trial`, `prompt`, `idle`); null when it was not |
 | `restart_reason` | string | why the chunk was a restart; null when it was not |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
-| `takeover_timestamp_ns` | int64 | `timed` only |
+| `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin; null for a restart, in `immediate` mode or without an estimate |
+| `takeover_deadline_ns` | int64 | what the executor was given; null when nothing is rejected for lateness |
 | `delay_estimate_ns` | float64 | the estimate used for this request |
 | `based_on_chunk_id` | string | plan the prior was sampled from |
 | `actions` | list of list of float64 | the model's full reply |

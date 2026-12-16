@@ -200,7 +200,7 @@ def _print_local_timing(
         f"send_output={(t_loop_done_ns - t_response_parsed_ns) / 1e6:.2f}ms "
         f"positions={len(actions.get('positions') or [])} "
         f"reset={prepared.reset} "
-        f"takeover={'timed' if 'takeover_timestamp_ns' in metadata else 'untimed'} "
+        f"deadline={'yes' if 'takeover_deadline_ns' in metadata else 'no'} "
         f"dropped_stale={int(dropped_stale)} "
         f"server_policy={_format_ms(timing.get('policy_ms'))} "
         f"server_ready={_format_ms(timing.get('response_ready_ms'))} "

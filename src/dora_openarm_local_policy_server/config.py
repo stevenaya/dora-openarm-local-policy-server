@@ -23,7 +23,8 @@ class Config(BaseModel):
     start_timeout_sec: float = Field(600.0, gt=0)
     inference_mode: Literal["async", "stop-and-go"] = "async"
     infer_hz: float = Field(10.0, gt=0)
-    action_window_start: int = Field(0, ge=0)
+    # Rows meant for earlier than this long after the observation are never executed.
+    action_skip_ms: float = Field(0.0, ge=0)
     action_window_size: int | None = Field(None, gt=0)
     reset_gap: float | None = Field(1.0, ge=0)
     timing_log_every: int = Field(1, ge=0)
@@ -31,18 +32,19 @@ class Config(BaseModel):
     prompt: str = ""
     # Execution interval = model interval * time_scale (2 = half speed).
     time_scale: float = Field(1.0, gt=0)
-    # None: "timed" when the model asks for the previous trajectory, else "aligned".
-    takeover_mode: Literal["timed", "aligned", "immediate"] | None = None
+    # aligned: every row is executed at its own time. immediate: played from arrival.
+    takeover_mode: Literal["aligned", "immediate"] = "aligned"
+    # Expected takeover = request sent + delay estimate + this margin.
     rtc_margin_ms: float = 10.0
-    rtc_max_lateness_ms: float = Field(50.0, ge=0)
+    # A chunk the executor would adopt later than this after the expected takeover is
+    # rejected; None: never.
+    rtc_max_lateness_ms: float | None = Field(None, ge=0)
     rtc_delay_bias_ms: float = 0.0
-    # Timed takeover only: never freeze fewer rows; the takeover moves later to match.
-    rtc_min_frozen_rows: int = Field(0, ge=0)
 
     @model_validator(mode="after")
     def _stop_and_go_window(self):
-        if self.inference_mode == "stop-and-go" and self.action_window_start != 0:
-            raise ValueError("stop-and-go requires action_window_start = 0")
+        if self.inference_mode == "stop-and-go" and self.action_skip_ms != 0:
+            raise ValueError("stop-and-go requires action_skip_ms = 0")
         return self
 
 

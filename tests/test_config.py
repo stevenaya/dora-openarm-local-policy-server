@@ -22,7 +22,7 @@ def test_defaults_and_values():
         settings.rtc_margin_ms,
         settings.rtc_max_lateness_ms,
         settings.rtc_delay_bias_ms,
-    ) == (10, 50, 0)
+    ) == (10, None, 0)
     assert (
         settings.takeover_mode == "immediate" and settings.loop_timing_log_every == 20
     )
@@ -35,10 +35,11 @@ def test_defaults_and_values():
         {"socket": "s", "infer-hz": 10},  # wrong key name
         {"socket": "s", "infer_hz": "fast"},  # wrong type
         {"socket": "s", "infer_hz": "10"},  # a number written as text
-        {"socket": "s", "action_window_start": 1.5},
+        {"socket": "s", "action_skip_ms": -1},
+        {"socket": "s", "takeover_mode": "timed"},
         {"socket": "s", "infer_hz": 0},
         {"socket": "s", "takeover_mode": "later"},
-        {"socket": "s", "inference_mode": "stop-and-go", "action_window_start": 2},
+        {"socket": "s", "inference_mode": "stop-and-go", "action_skip_ms": 100},
         {"socket": "s", "time_scale": 0},
     ],
 )
