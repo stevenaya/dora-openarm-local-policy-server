@@ -36,6 +36,8 @@ class Config(BaseModel):
     rtc_margin_ms: float = 10.0
     rtc_max_lateness_ms: float = Field(50.0, ge=0)
     rtc_delay_bias_ms: float = 0.0
+    # Timed takeover only: never freeze fewer rows; the takeover moves later to match.
+    rtc_min_frozen_rows: int = Field(0, ge=0)
 
     @model_validator(mode="after")
     def _stop_and_go_window(self):

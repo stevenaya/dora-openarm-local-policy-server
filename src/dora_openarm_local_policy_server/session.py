@@ -110,6 +110,12 @@ class Session:
             if self.model_interval_ns is None
             else round(self.model_interval_ns * config.time_scale)
         )
+        if config.rtc_min_frozen_rows and (
+            self.mode != "timed" or self.execution_interval_ns is None
+        ):
+            raise ValueError(
+                "rtc_min_frozen_rows needs timed takeover and a model that declares action.hz"
+            )
         self.prompt = config.prompt
         self.window_start = config.action_window_start
         self.window_size = config.action_window_size
@@ -218,6 +224,11 @@ class Session:
                     arrival = takeover
                     if interval is not None:
                         frozen = timing.frozen_rows(takeover, origin, interval)
+                        floor = self.config.rtc_min_frozen_rows
+                        if frozen < floor:
+                            # Take over later, exactly on the first row that is not frozen.
+                            frozen = floor
+                            takeover = arrival = origin + floor * interval
             else:
                 arrival = sent_ns + round(estimate or 0)
                 if self.mode == "immediate":

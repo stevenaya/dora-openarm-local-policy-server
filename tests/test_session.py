@@ -95,6 +95,31 @@ def test_aligned_is_the_default_without_prior(ring):
     assert len(action["positions"]) == 10 and "takeover_timestamp_ns" not in metadata
 
 
+def test_frozen_row_floor_moves_the_takeover_later(ring):
+    """A floor above the computed count freezes that many rows and takes over on that row."""
+    rig = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_min_frozen_rows=6)
+    first, _ = rig.step(T0)
+    rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    rig.now = T0 + 200 * MS
+    observation_ns = T0 + 180 * MS
+    context, action = rig.step(observation_ns)
+    # The delay estimate alone gives 3 rows and a takeover 90 ms after row 0.
+    takeover = observation_ns + 6 * STEP
+    assert context.frozen == context.wire["prior"]["frozen"] == 6
+    assert context.takeover_ns == action["metadata"]["takeover_timestamp_ns"] == takeover
+    assert action["metadata"]["row_timestamps_ns"][0] == takeover
+    assert action["record"]["window_start"] == 6
+    # A floor below the computed count changes nothing.
+    low = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_min_frozen_rows=2)
+    first, _ = low.step(T0)
+    low.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    low.now = T0 + 200 * MS
+    context, _ = low.step(observation_ns)
+    assert context.frozen == 3 and context.takeover_ns == low.now + 70 * MS
+    with pytest.raises(ValueError, match="needs timed takeover"):
+        Rig(ring, FakeModel(prior=True), takeover_mode="aligned", rtc_min_frozen_rows=6)
+
+
 def test_timed_takeover_with_prior(ring):
     """Compute takeover and frozen rows, send the prior and hand over from the takeover row."""
     rig = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_max_lateness_ms=40)

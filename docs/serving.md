@@ -35,6 +35,7 @@ variables and no command-line options.
 | `rtc_margin_ms` | 10 | added to the delay estimate for the takeover time |
 | `rtc_max_lateness_ms` | 50 | how late a timed chunk may arrive and still be adopted |
 | `rtc_delay_bias_ms` | 0 | moves row 0 earlier than the observation time |
+| `rtc_min_frozen_rows` | 0 | `timed` only: least number of frozen rows |
 | `action_window_start` | 0 | rows skipped in `aligned`/`immediate` mode |
 | `action_window_size` | null | rows handed over; null = the rest of the chunk |
 | `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
@@ -133,6 +134,13 @@ observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
 The default is `timed` when the model asks for a prior and `aligned` otherwise;
 stop-and-go is always `immediate`. `frozen = ceil((takeover − row 0 time) /
 execution interval)`.
+
+`rtc_min_frozen_rows` is a floor on that number in `timed` mode. When the delay
+estimate gives fewer rows, the takeover moves later, to `row 0 time + floor ×
+execution interval`, so that the chunk is handed over from row `floor` and the
+model is told the same number. It never moves the takeover earlier. The node
+refuses to start with this setting in another mode or with a model that declares
+no `action.hz`.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then
