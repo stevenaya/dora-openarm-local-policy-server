@@ -44,7 +44,7 @@ def test_latest_observation_id_decrease_is_reset_fallback():
 
 def session():
     """Build a session for a model that takes no prior."""
-    card = protocol.parse_handshake(FakeModel().handshake()).card
+    card = protocol.parse_handshake(FakeModel(horizon=3).handshake()).card
     return Session(Config(socket="unused", reset_gap=None), card, clock=lambda: T0)
 
 
@@ -60,7 +60,7 @@ def test_reset_is_resent_until_a_reply_is_completed():
     assert first.reset_reason == "request"  # reply dropped: complete() is never called
     second = current.prepare(1, make_metadata(T0 + 1), "task", {}, [])
     assert second.reset_reason == "request"
-    current.complete(second, reply(second, 2), T0 + 2)
+    current.complete(second, reply(second, 3), T0 + 2)
     third = current.prepare(1, make_metadata(T0 + 3), "task", {}, [])
     assert third.reset_reason is None
 

@@ -5,7 +5,6 @@ wall clock. No sockets, no Dora, no model.
 """
 
 from dataclasses import dataclass
-import math
 
 import numpy as np
 
@@ -72,21 +71,17 @@ class Timeline:
         self.times, self.positions = times, positions
         self.chunk_id = chunk_id
 
-    def sample(self, start_ns, interval_ns, max_rows=None):
-        """Resample from ``start_ns`` every ``interval_ns``; only rows the trajectory covers.
+    def sample(self, times_ns):
+        """Read the trajectory at ``times_ns``; only the times it covers.
 
         Before the first plan the arms were holding still, so times earlier than
-        the first row read as that row. Returns None when ``start_ns`` lies
+        the first row read as that row. Returns None when the first time lies
         after the last planned row.
         """
-        if self.empty or start_ns > self.times[-1]:
+        times = np.asarray(times_ns, dtype=np.int64)
+        if self.empty or times[0] > self.times[-1]:
             return None
-        rows = int((self.times[-1] - start_ns) // interval_ns) + 1
-        if max_rows is not None:
-            rows = min(rows, int(max_rows))
-        query = (start_ns - self.times[0]) + np.arange(
-            rows, dtype=np.int64
-        ) * interval_ns
+        query = times[times <= self.times[-1]] - self.times[0]
         source = (self.times - self.times[0]).astype(np.float64)
         return np.stack(
             [
@@ -102,39 +97,46 @@ def interval_from_hz(hz):
     return round(1e9 / float(hz))
 
 
-def row_offsets_ns(rows, *, reply_dt_ns=None, interval_ns=None, time_scale=1.0):
-    """Execution-time offset of every action row relative to row 0.
+def declared_offsets_ns(*, hz=None, offset=0.0, horizon=None, dt_ns=None):
+    """Offset of every action row from the observation time, as the card declares it.
 
-    A reply's own ``dt_ns`` wins over the card's frequency. The result is the
-    model's spacing multiplied by ``time_scale``.
+    Evenly spaced rows: row ``i`` lies ``(offset + i)`` intervals after the
+    observation. Otherwise the card lists the offsets itself. None when the card
+    declares neither, so every reply has to bring its own times.
     """
-    if reply_dt_ns is not None:
-        offsets = [int(value) for value in reply_dt_ns]
-        if len(offsets) != rows:
-            raise ValueError(
-                f"Reply dt_ns has {len(offsets)} entries for {rows} action rows"
-            )
-        if offsets[0] != 0 or any(b <= a for a, b in zip(offsets, offsets[1:])):
-            raise ValueError("Reply dt_ns must start at 0 and be strictly increasing")
-    elif interval_ns is not None:
-        offsets = [index * interval_ns for index in range(rows)]
-    else:
-        raise ValueError(
-            "No action timing: the model card declares no action.hz and the reply has no dt_ns"
-        )
+    if dt_ns is not None:
+        return [int(value) for value in dt_ns]
+    if hz is None:
+        return None
+    interval = interval_from_hz(hz)
+    return [round((offset + index) * interval) for index in range(horizon)]
+
+
+def reply_offsets_ns(dt_ns, rows):
+    """Check the times a reply gives for its own rows, relative to the observation."""
+    offsets = [int(value) for value in dt_ns]
+    if len(offsets) != rows:
+        raise ValueError(f"Reply dt_ns has {len(offsets)} entries for {rows} action rows")
+    if any(b <= a for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("Reply dt_ns must be strictly increasing")
+    return offsets
+
+
+def scaled(offsets_ns, time_scale):
+    """Stretch the offsets about the observation time by ``time_scale``."""
     if time_scale == 1.0:
-        return offsets
-    scaled = [round(value * time_scale) for value in offsets]
-    if any(b <= a for a, b in zip(scaled, scaled[1:])):
+        return list(offsets_ns)
+    result = [round(value * time_scale) for value in offsets_ns]
+    if any(b <= a for a, b in zip(result, result[1:])):
         raise ValueError(
             "time_scale collapses two action rows onto the same nanosecond"
         )
-    return scaled
+    return result
 
 
-def frozen_rows(takeover_ns, origin_ns, interval_ns):
-    """Rows of the new chunk that lie before ``takeover_ns`` and will not be executed."""
-    return max(0, math.ceil((takeover_ns - origin_ns) / interval_ns))
+def rows_before(times_ns, instant_ns):
+    """Rows of a chunk that lie before ``instant_ns`` and will not be executed."""
+    return int(np.searchsorted(np.asarray(times_ns, dtype=np.int64), instant_ns, side="left"))
 
 
 @dataclass(frozen=True)

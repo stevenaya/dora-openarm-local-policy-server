@@ -102,19 +102,20 @@ class Session:
             if self.stop_and_go
             else config.takeover_mode or ("timed" if card.wants_prior else "aligned")
         )
-        self.model_interval_ns = (
-            None if card.action_hz is None else timing.interval_from_hz(card.action_hz)
+        declared = timing.declared_offsets_ns(
+            hz=card.action_hz, offset=card.offset, horizon=card.horizon, dt_ns=card.dt_ns
         )
-        self.execution_interval_ns = (
-            None
-            if self.model_interval_ns is None
-            else round(self.model_interval_ns * config.time_scale)
+        # Execution-time offset of every row from the observation time, as the card
+        # declares it; None when every reply brings its own times.
+        self.offsets_ns = (
+            None if declared is None else timing.scaled(declared, config.time_scale)
         )
         if config.rtc_min_frozen_rows and (
-            self.mode != "timed" or self.execution_interval_ns is None
+            self.mode != "timed" or self.offsets_ns is None
         ):
             raise ValueError(
-                "rtc_min_frozen_rows needs timed takeover and a model that declares action.hz"
+                "rtc_min_frozen_rows needs timed takeover and a model whose card declares "
+                "its action times"
             )
         self.prompt = config.prompt
         self.window_start = config.action_window_start
@@ -123,7 +124,6 @@ class Session:
         self.reset_pending = self.first = True
         self.trial_id = self.last_end = self.last_observation_ns = None
         self.last_params = None
-        self.last_rows = card.horizon
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
         self.timeline = timing.Timeline()
@@ -193,16 +193,18 @@ class Session:
 
         sent_ns = self.clock()
         estimate = self.delay.value_ns
-        interval = self.execution_interval_ns
         # A restart shows the model no prior and plays the chunk from its first row on arrival.
         restart = self.first or self.stop_and_go
         restart_reason = (
             "first chunk" if self.first else ("stop-and-go" if restart else None)
         )
-        origin, takeover, frozen, prior, based_on, arrival = (
+        # ``origin`` is the instant the rows' offsets count from: the observation time,
+        # unless the card's lag or the bias setting moves it.
+        origin, takeover, frozen, prior, based_on, arrival, times = (
             observation_ns,
             None,
             0,
+            None,
             None,
             None,
             None,
@@ -213,6 +215,8 @@ class Session:
                     self.card.origin_lag * (observation_ns - self.last_observation_ns)
                 )
             origin -= round(self.config.rtc_delay_bias_ms * 1e6)
+            if self.offsets_ns is not None:
+                times = [origin + offset for offset in self.offsets_ns]
             if self.mode == "timed":
                 if estimate is None:
                     restart, restart_reason = True, "no delay estimate yet"
@@ -222,30 +226,30 @@ class Session:
                         estimate + self.config.rtc_margin_ms * 1e6
                     )
                     arrival = takeover
-                    if interval is not None:
-                        frozen = timing.frozen_rows(takeover, origin, interval)
+                    if times is not None:
+                        frozen = timing.rows_before(times, takeover)
                         floor = self.config.rtc_min_frozen_rows
                         if frozen < floor:
                             # Take over later, exactly on the first row that is not frozen.
                             frozen = floor
-                            takeover = arrival = origin + floor * interval
+                            if floor < len(times):
+                                takeover = arrival = times[floor]
             else:
                 arrival = sent_ns + round(estimate or 0)
                 if self.mode == "immediate":
                     frozen = self.window_start
-                elif interval is not None:
-                    frozen = timing.frozen_rows(arrival, origin, interval)
+                elif times is not None:
+                    frozen = timing.rows_before(times, arrival)
         if not restart and self.card.wants_prior:
-            horizon = self.last_rows
             if self.timeline.empty or self.timeline.end_ns < arrival:
                 restart, restart_reason = (
                     True,
                     "old trajectory ends before the new chunk arrives",
                 )
-            elif horizon is not None and frozen >= horizon:
+            elif frozen >= len(times):
                 restart, restart_reason = True, "frozen rows cover the horizon"
             else:
-                sampled = self.timeline.sample(origin, interval, horizon)
+                sampled = self.timeline.sample(times)
                 if sampled is None:
                     restart, restart_reason = (
                         True,
@@ -344,15 +348,10 @@ class Session:
         }
         metadata["reset"] = bool(context.restart and rows)
         selected, row_times, window_start = [], [], 0
+        first_row_ns = context.origin_ns
         if rows:
-            self.last_rows = self.card.horizon or rows
-            reply_dt = reply.get("dt_ns")
-            offsets = timing.row_offsets_ns(
-                rows,
-                reply_dt_ns=reply_dt,
-                interval_ns=self.model_interval_ns,
-                time_scale=self.config.time_scale,
-            )
+            offsets = self._row_offsets(reply.get("dt_ns"), rows)
+            first_row_ns = context.origin_ns + offsets[0]
             chosen = timing.handoff(
                 context.mode,
                 offsets,
@@ -397,7 +396,7 @@ class Session:
             "reset_reason": context.reset_reason,
             "restart_reason": context.restart_reason,
             "takeover_mode": context.mode,
-            "origin_timestamp_ns": context.origin_ns,
+            "origin_timestamp_ns": first_row_ns,
             "takeover_timestamp_ns": metadata.get("takeover_timestamp_ns"),
             "delay_estimate_ns": context.delay_estimate_ns,
             "based_on_chunk_id": context.based_on_chunk_id,
@@ -431,6 +430,23 @@ class Session:
             )
         response["sent_ns"] = context.sent_ns
         return response
+
+    def _row_offsets(self, reply_dt_ns, rows):
+        """Execution-time offset of every row from the observation time; a reply's own win."""
+        if reply_dt_ns is not None:
+            return timing.scaled(
+                timing.reply_offsets_ns(reply_dt_ns, rows), self.config.time_scale
+            )
+        if self.offsets_ns is None:
+            raise ValueError(
+                "No action timing: the model card declares neither action.hz nor "
+                "action.dt_ns and the reply has no dt_ns"
+            )
+        if rows != len(self.offsets_ns):
+            raise ValueError(
+                f"Reply has {rows} action rows; the model card declares {len(self.offsets_ns)}"
+            )
+        return self.offsets_ns
 
     def sent(self, response):
         """Consume the first window only after a nonempty current result was published."""

@@ -55,6 +55,8 @@ class FakeModel:
         prior=False,
         timestamp=False,
         origin_lag=0.0,
+        offset=0.0,
+        card_dt_ns=None,
         latency_ms=0.0,
         reply_dt=False,
         drift=0.0,
@@ -65,6 +67,10 @@ class FakeModel:
         self.prior, self.timestamp = bool(prior), bool(timestamp)
         self.origin_lag, self.latency_ms = float(origin_lag), float(latency_ms)
         self.reply_dt, self.name = bool(reply_dt), name
+        self.offset = float(offset)
+        self.card_dt_ns = None if card_dt_ns is None else list(card_dt_ns)
+        if self.card_dt_ns is not None:
+            self.horizon = len(self.card_dt_ns)
         self.drift = float(
             drift
         )  # added to every joint per row, to make motion visible
@@ -80,7 +86,9 @@ class FakeModel:
             "checkpoint": None,
             "action": {
                 "horizon": self.horizon,
-                "hz": None if self.reply_dt else self.hz,
+                "hz": None if self.reply_dt or self.card_dt_ns else self.hz,
+                "offset": self.offset,
+                "dt_ns": self.card_dt_ns,
                 "origin_lag": self.origin_lag,
             },
             "observation": {
@@ -249,6 +257,12 @@ def main():
         "--timestamp", action="store_true", help="ask for the observation time"
     )
     parser.add_argument("--origin-lag", type=float, default=0.0)
+    parser.add_argument(
+        "--offset",
+        type=float,
+        default=0.0,
+        help="first row's offset from the observation, in row intervals",
+    )
     parser.add_argument("--latency-ms", type=float, default=0.0)
     parser.add_argument(
         "--drift", type=float, default=0.0, help="radians added per row"
@@ -267,6 +281,7 @@ def main():
             prior=args.prior,
             timestamp=args.timestamp,
             origin_lag=args.origin_lag,
+            offset=args.offset,
             latency_ms=args.latency_ms,
             drift=args.drift,
             reply_dt=args.reply_dt,

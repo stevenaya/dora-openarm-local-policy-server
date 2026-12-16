@@ -59,8 +59,24 @@ node with an error status. Once ready, the node publishes the `ready` status wit
 the card as JSON text in the metadata key `model_card`, for whoever records the
 run; the node itself writes no file.
 
-From the card the node reads `action.hz`, `action.horizon`, `action.origin_lag`,
-`capabilities.prior`, `observation.timestamp` and the `params` list.
+From the card the node reads the `action` group, `capabilities.prior`,
+`observation.timestamp` and the `params` list.
+
+The `action` group says when each row of a prediction is meant to be executed,
+counted from the observation the model was given. It takes one of three forms:
+
+| Form | Card entries | Row `i` lies at |
+| --- | --- | --- |
+| evenly spaced | `hz`, `horizon`, optional `offset` (default 0) | `(offset + i) / hz` after the observation |
+| listed | `dt_ns`: one integer per row, strictly increasing | `dt_ns[i]` nanoseconds after the observation |
+| per reply | neither | the reply's own `dt_ns` |
+
+`offset` is counted in row intervals and may be any number: 0 when row 0 is the
+pose at the observation, 1 when row 0 is the next step, negative when the model
+also predicts rows before the observation. `horizon` is required with `hz`; with
+`dt_ns` it is the length of the list. A model that asks for a prior must declare
+one of the first two forms, because the prior is sampled at those times before
+the model answers. `origin_lag` is described under [Takeover](#takeover).
 
 ## Request
 
@@ -96,8 +112,10 @@ From the card the node reads `action.hz`, `action.horizon`, `action.origin_lag`,
  "debug": {"timing": {}, "log": {}}}
 ```
 
-`actions` may be empty (no action this time). `dt_ns` is optional; without it row
-times come from the card's `action.hz`. `released` lists the ring sequences the
+`actions` may be empty (no action this time). `dt_ns` is optional: one integer
+per row, strictly increasing, in nanoseconds after the observation. It is for a
+model that predicts its row times; when present it replaces the card's timing for
+this reply. Without it the reply must have exactly the rows the card declares. `released` lists the ring sequences the
 model no longer needs; it is honoured even when the actions are discarded or the
 reply is an error. An error reply is `{"error": "text"}` with optional `id` and
 `released`; the node stops with that text as its status. There is no inference
@@ -120,10 +138,10 @@ has been accepted.
 
 ## Takeover
 
-Row `i` of a chunk belongs at `row 0 time + offset i`, where the offsets are the
-reply's `dt_ns` or `i / action.hz`, multiplied by `time_scale`. Row 0's time is
-the observation time, moved back by `origin_lag × (time since the previous
-observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
+Row `i` of a chunk belongs at `origin + time_scale × offset i`, where the offsets
+are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or `dt_ns[i]`). The
+origin is the observation time, moved back by `origin_lag × (time since the
+previous observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
 
 | Mode | When the chunk takes over | Rows handed to the executor |
 | --- | --- | --- |
@@ -132,15 +150,14 @@ observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
 | `immediate` | when it arrives | from `action_window_start`, played from the first row |
 
 The default is `timed` when the model asks for a prior and `aligned` otherwise;
-stop-and-go is always `immediate`. `frozen = ceil((takeover − row 0 time) /
-execution interval)`.
+stop-and-go is always `immediate`. `frozen` is the number of rows whose time lies
+before the takeover.
 
 `rtc_min_frozen_rows` is a floor on that number in `timed` mode. When the delay
-estimate gives fewer rows, the takeover moves later, to `row 0 time + floor ×
-execution interval`, so that the chunk is handed over from row `floor` and the
-model is told the same number. It never moves the takeover earlier. The node
-refuses to start with this setting in another mode or with a model that declares
-no `action.hz`.
+estimate gives fewer rows, the takeover moves later, to the time of row `floor`,
+so that the chunk is handed over from that row and the model is told the same
+number. It never moves the takeover earlier. The node refuses to start with this
+setting in another mode or with a model whose card declares no row times.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then
@@ -220,7 +237,7 @@ apply is null.
 | `reset_reason` | string | why `reset` was sent (`request`, `trial`, `prompt`, `idle`); null when it was not |
 | `restart_reason` | string | why the chunk was a restart; null when it was not |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
-| `origin_timestamp_ns` | int64 | time of row 0 |
+| `origin_timestamp_ns` | int64 | time of row 0 of `actions` |
 | `takeover_timestamp_ns` | int64 | `timed` only |
 | `delay_estimate_ns` | float64 | the estimate used for this request |
 | `based_on_chunk_id` | string | plan the prior was sampled from |

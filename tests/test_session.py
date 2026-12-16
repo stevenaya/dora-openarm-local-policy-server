@@ -227,11 +227,75 @@ def test_delay_bias_moves_row_zero_back(ring):
     assert action["metadata"]["row_timestamps_ns"][0] == T0 + 50 * MS
 
 
+def test_card_offset_moves_every_row(ring):
+    """Row 0 lies ``offset`` intervals after the observation: prior, frozen and handoff follow."""
+    rig = Rig(ring, FakeModel(prior=True, offset=1.0), rtc_margin_ms=10)
+    first, _ = rig.step(T0)
+    rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    rig.now = T0 + 200 * MS
+    observation_ns = T0 + 180 * MS
+    context, action = rig.step(observation_ns)
+    # Rows lie at 213, 247, 280 ms...; the takeover at 270 ms leaves two of them before it.
+    assert context.takeover_ns == T0 + 270 * MS and context.frozen == 2
+    prior = context.wire["prior"]
+    # The prior's row 0 is the old trajectory one interval after the observation.
+    assert prior["actions"][0][0] == pytest.approx(
+        1.0 + 0.001 * (120 * MS + STEP) / (4 * MS), abs=1e-4
+    )
+    assert action["metadata"]["row_timestamps_ns"][0] == observation_ns + 2 * STEP
+    assert action["record"]["window_start"] == 1
+    assert action["record"]["origin_timestamp_ns"] == observation_ns + STEP
+
+    early = Rig(ring, FakeModel(offset=-1.5), takeover_mode="aligned")
+    early.step(T0)
+    early.now = T0 + 100 * MS
+    _, action = early.step(T0 + 90 * MS)
+    assert action["metadata"]["row_timestamps_ns"][:2] == [
+        T0 + 90 * MS + round(-1.5 * STEP),
+        T0 + 90 * MS + round(-0.5 * STEP),
+    ]
+
+
+def test_card_row_times_need_not_be_even(ring):
+    """A card may list every row's offset from the observation instead of a rate."""
+    offsets = [10 * MS, 30 * MS, 70 * MS, 150 * MS]
+    rig = Rig(ring, FakeModel(prior=True, card_dt_ns=offsets), rtc_margin_ms=10)
+    first, _ = rig.step(T0)
+    rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    rig.now = T0 + 100 * MS
+    observation_ns = T0 + 90 * MS
+    context, action = rig.step(observation_ns)
+    # Takeover at 170 ms = 80 ms after the observation: rows at 10, 30 and 70 ms are frozen.
+    assert context.takeover_ns == T0 + 170 * MS and context.frozen == 3
+    rows = [row[0] for row in context.wire["prior"]["actions"]]
+    assert rows == pytest.approx(
+        [1.0 + 0.001 * (30 * MS + offset) / (4 * MS) for offset in offsets], abs=1e-4
+    )
+    assert action["metadata"]["row_timestamps_ns"] == [
+        observation_ns + 70 * MS,
+        observation_ns + 150 * MS,
+    ]
+
+
 def test_reply_dt_and_missing_timing(ring):
     """Use the reply's own row offsets, and fail when no timing exists at all."""
     rig = Rig(ring, FakeModel(reply_dt=True, horizon=3))
     _, action = rig.step(T0)
     assert action["metadata"]["row_timestamps_ns"] == [0, STEP, round(2e9 / 30)]
+    # A reply's own times win over the card and are counted from the observation.
+    declared = Rig(ring, FakeModel(horizon=2), takeover_mode="aligned")
+    declared.step(T0)
+    context = declared.session.prepare(1, make_metadata(T0 + 90 * MS), "task", {}, [])
+    reply = {"id": context.request_id, "actions": [[0.0] * 16] * 3}
+    with pytest.raises(ValueError, match="the model card declares 2"):
+        declared.session.complete(context, reply, T0)
+    reply["dt_ns"] = [-5 * MS, 20 * MS, 60 * MS]
+    action = declared.session.complete(context, reply, T0)
+    assert action["metadata"]["row_timestamps_ns"] == [
+        T0 + 85 * MS,
+        T0 + 110 * MS,
+        T0 + 150 * MS,
+    ]
     context = rig.session.prepare(1, make_metadata(T0 + 1), "task", {}, [])
     with pytest.raises(ValueError, match="No action timing"):
         rig.session.complete(
