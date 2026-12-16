@@ -128,8 +128,9 @@ def test_skip_keeps_at_least_that_much_frozen(ring):
     rig.now = T0 + 200 * MS
     observation_ns = T0 + 180 * MS
     context, action = rig.step(observation_ns)
-    # The delay estimate alone expects the takeover 90 ms after the observation: 3 rows.
-    assert context.expected_ns == rig.now + 70 * MS
+    # The delay estimate alone expects the takeover 92 ms after the observation
+    # (70 ms after the request, on the executor's 4 ms grid): 3 rows.
+    assert context.expected_ns == rig.now + 72 * MS
     assert context.frozen == context.wire["prior"]["frozen"] == 6
     first_row = observation_ns + 6 * STEP
     assert action["metadata"]["row_timestamps_ns"][0] == first_row
@@ -143,7 +144,7 @@ def test_skip_keeps_at_least_that_much_frozen(ring):
     low.now = T0 + 200 * MS
     context, action = low.step(observation_ns)
     assert context.frozen == 3 and action["record"]["window_start"] == 2
-    assert action["metadata"]["takeover_deadline_ns"] == low.now + 70 * MS + 40 * MS
+    assert action["metadata"]["takeover_deadline_ns"] == low.now + 72 * MS + 40 * MS
 
 
 def test_expected_takeover_with_prior(ring):
@@ -157,7 +158,8 @@ def test_expected_takeover_with_prior(ring):
     rig.now = T0 + 200 * MS
     observation_ns = T0 + 180 * MS
     context, action = rig.step(observation_ns)
-    takeover = rig.now + 60 * MS + 10 * MS
+    # 60 ms of delay and 10 ms of margin, rounded up to the executor's 4 ms grid.
+    takeover = rig.now + 72 * MS
     frozen = -(-(takeover - observation_ns) // STEP)
     assert context.expected_ns == takeover and context.frozen == frozen == 3
     prior = context.wire["prior"]
@@ -258,8 +260,8 @@ def test_card_offset_moves_every_row(ring):
     rig.now = T0 + 200 * MS
     observation_ns = T0 + 180 * MS
     context, action = rig.step(observation_ns)
-    # Rows lie at 213, 247, 280 ms...; the takeover at 270 ms leaves two of them before it.
-    assert context.expected_ns == T0 + 270 * MS and context.frozen == 2
+    # Rows lie at 213, 247, 280 ms...; the takeover at 272 ms leaves two of them before it.
+    assert context.expected_ns == T0 + 272 * MS and context.frozen == 2
     prior = context.wire["prior"]
     # The prior's row 0 is the old trajectory one interval after the observation.
     assert prior["actions"][0][0] == pytest.approx(
@@ -288,8 +290,8 @@ def test_card_row_times_need_not_be_even(ring):
     rig.now = T0 + 100 * MS
     observation_ns = T0 + 90 * MS
     context, action = rig.step(observation_ns)
-    # Takeover at 170 ms = 80 ms after the observation: rows at 10, 30 and 70 ms are frozen.
-    assert context.expected_ns == T0 + 170 * MS and context.frozen == 3
+    # Takeover at 172 ms = 82 ms after the observation: rows at 10, 30 and 70 ms are frozen.
+    assert context.expected_ns == T0 + 172 * MS and context.frozen == 3
     rows = [row[0] for row in context.wire["prior"]["actions"]]
     assert rows == pytest.approx(
         [1.0 + 0.001 * (30 * MS + offset) / (4 * MS) for offset in offsets], abs=1e-4

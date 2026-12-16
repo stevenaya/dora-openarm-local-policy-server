@@ -219,8 +219,9 @@ class Session:
                 start_ns = origin + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
             if self.mode == "aligned" and estimate is not None:
                 # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
-                expected = arrival = sent_ns + round(
-                    estimate + self.config.rtc_margin_ms * 1e6
+                # The executor starts the plan on its next command after the arrival.
+                expected = arrival = self.timeline.next_command_ns(
+                    sent_ns + round(estimate + self.config.rtc_margin_ms * 1e6)
                 )
             # The chunk starts to be executed at the later of the two; the rows before
             # that are what the model is told to keep.

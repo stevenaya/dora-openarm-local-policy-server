@@ -145,8 +145,12 @@ previous observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
 The same steps apply to every chunk that is not a restart, whether or not the
 model takes a prior:
 
-1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`. It is a
-   prediction of when the executor will have the chunk, not an appointment.
+1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`, rounded
+   up to the executor's next command. An upsampling executor commands on a
+   fixed grid (the multiples of its control period) and starts a new plan on a
+   grid point; the node reads that grid from the plan in the receipts. The
+   margin therefore only has to cover how much the delay varies. It is a
+   prediction of when the executor will start the chunk, not an appointment.
 2. *Skip*: the rows executed less than `action_skip_ms` after the observation
    the model was given are not handed over (compared to the microsecond, so
    100 ms is exactly three rows at 30 Hz with `action.offset` 0). It is counted
@@ -254,7 +258,7 @@ apply is null.
 | `reset_reason` | string | why `reset` was sent (`request`, `trial`, `prompt`, `idle`); null when it was not |
 | `restart_reason` | string | why the chunk was a restart; null when it was not |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
-| `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin; null for a restart, in `immediate` mode or without an estimate |
+| `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |
 | `takeover_deadline_ns` | int64 | what the executor was given; null when nothing is rejected for lateness |
 | `delay_estimate_ns` | float64 | the estimate used for this request |
 | `based_on_chunk_id` | string | plan the prior was sampled from |

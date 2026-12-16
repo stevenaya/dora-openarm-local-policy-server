@@ -48,6 +48,17 @@ def test_timeline_reads_only_covered_times_and_stitches_plans():
     assert rows[-1, 0] == pytest.approx(200.0)
 
 
+def test_timeline_rounds_up_to_the_executor_command_grid():
+    timeline = timing.Timeline()
+    assert timeline.next_command_ns(1_001) == 1_001  # no plan yet
+    timeline.adopt("a", [4_000, 8_000, 12_000], [[0.0], [1.0], [2.0]])
+    assert [timeline.next_command_ns(t) for t in (20_000, 20_001, 23_999)] == [20_000, 24_000, 24_000]
+    # Rows at their own times, not on a grid of their spacing: nothing to round to.
+    timeline.clear()
+    timeline.adopt("b", [1_000, 34_000, 67_000], [[0.0], [1.0], [2.0]])
+    assert timeline.next_command_ns(70_500) == 70_500
+
+
 def test_timeline_rejects_mismatched_plan():
     """Reject a plan whose rows and times differ in number."""
     with pytest.raises(ValueError):

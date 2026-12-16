@@ -58,6 +58,20 @@ class Timeline:
         """Time of the last planned row."""
         return int(self.times[-1])
 
+    def next_command_ns(self, time_ns):
+        """First time at or after ``time_ns`` at which the executor sends a command.
+
+        An upsampling executor commands on a fixed grid, the multiples of its
+        control period, and starts a new plan on a grid point. A plan that does
+        not lie on such a grid leaves ``time_ns`` as it is.
+        """
+        if self.times.size < 2:
+            return time_ns
+        period = int(self.times[-1] - self.times[-2])
+        if period <= 0 or int(self.times[-1]) % period:
+            return time_ns
+        return -(-time_ns // period) * period
+
     def adopt(self, chunk_id, timestamps_ns, positions):
         """Append a newly adopted plan; rows of older plans at or after its start are dropped."""
         times = np.asarray(timestamps_ns, dtype=np.int64)
