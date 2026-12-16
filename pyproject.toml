@@ -26,7 +26,6 @@ dependencies = [
   "numpy",
   "pyarrow",
   "pydantic >= 2",
-  "openarm-policy-runtime",
 ]
 
 [dependency-groups]
