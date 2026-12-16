@@ -211,13 +211,12 @@ class Session:
             if self.offsets_ns is not None:
                 times = [origin + offset for offset in self.offsets_ns]
             if self.skip_ms:
-                # A fixed cut of the chunk's head, on the model's own time axis: the rows
-                # the card places less than this after the observation. It is the same
-                # rows whatever moves the origin or stretches the execution.
+                # A fixed cut of the chunk's head: the rows executed less than this long
+                # after row 0's reference, the observation the model was given. Counted
+                # from the origin, so nothing that moves the origin changes the rows; in
+                # execution time, so a slower playback cuts fewer of them.
                 # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
-                start_ns = origin - _SKIP_SLACK_NS + round(
-                    self.skip_ms * 1e6 * self.config.time_scale
-                )
+                start_ns = origin + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
             if self.mode == "aligned" and estimate is not None:
                 # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
                 expected = arrival = sent_ns + round(

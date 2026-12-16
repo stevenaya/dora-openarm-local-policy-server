@@ -35,7 +35,7 @@ variables and no command-line options.
 | `rtc_margin_ms` | 10 | added to the delay estimate for the expected takeover |
 | `rtc_max_lateness_ms` | null | a chunk taking over later than this after the expected takeover is rejected; null = never |
 | `rtc_delay_bias_ms` | 0 | moves row 0 earlier than the observation time |
-| `action_skip_ms` | 0 | rows the model places less than this after its observation are not executed |
+| `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
 | `action_window_size` | null | rows to execute; null = the rest of the chunk |
 | `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
 | `timing_log_every` | 1 | per-chunk console line; 0 = silent |
@@ -147,11 +147,12 @@ model takes a prior:
 
 1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`. It is a
    prediction of when the executor will have the chunk, not an appointment.
-2. *Skip*: the rows the model places less than `action_skip_ms` after its
-   observation are not handed over (compared to the microsecond, so 100 ms is
-   exactly three rows at 30 Hz with `action.offset` 0). This is measured on the
-   model's own time axis, so it is the same rows whatever `origin_lag`,
-   `rtc_delay_bias_ms` or `time_scale` do to their execution times.
+2. *Skip*: the rows executed less than `action_skip_ms` after the observation
+   the model was given are not handed over (compared to the microsecond, so
+   100 ms is exactly three rows at 30 Hz with `action.offset` 0). It is counted
+   from the origin, so `origin_lag` and `rtc_delay_bias_ms` do not change which
+   rows these are; it is execution time, so with `time_scale` 2 the same 100 ms
+   covers half as many rows.
 3. `frozen` = the number of rows that are skipped or lie before the expected
    takeover, whichever is more.
    A model that asks for a prior is told this number; it is the first row the

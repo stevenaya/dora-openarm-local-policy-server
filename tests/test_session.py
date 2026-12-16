@@ -97,19 +97,20 @@ def test_aligned_rows_keep_their_own_times(ring):
     assert context.expected_ns is None
 
 
-def test_skip_is_the_same_rows_whatever_moves_or_stretches_them(ring):
-    """The skip is measured on the model's own time axis: 100 ms at 30 Hz is three rows."""
-    for settings in (
-        {"takeover_mode": "immediate"},
-        {},
-        {"time_scale": 2.0},
-        {"rtc_delay_bias_ms": 30},
+def test_skip_counts_execution_time_from_the_models_own_origin(ring):
+    """100 ms at 30 Hz is three rows wherever the origin is moved; fewer when played slower."""
+    for settings, rows in (
+        ({"takeover_mode": "immediate"}, 3),
+        ({}, 3),
+        ({"rtc_delay_bias_ms": 30}, 3),
+        ({"time_scale": 2.0}, 2),  # rows at 0, 67, 133 ms
+        ({"time_scale": 2.0, "takeover_mode": "immediate"}, 2),
     ):
         rig = Rig(ring, FakeModel(origin_lag=1.0), action_skip_ms=100, **settings)
         rig.step(T0)
         rig.now = T0 + 120 * MS
         _, action = rig.step(T0 + 100 * MS)
-        assert action["record"]["window_start"] == 3, settings
+        assert action["record"]["window_start"] == rows, settings
     # A model whose row 0 lies one interval after the observation loses one row less.
     rig = Rig(ring, FakeModel(offset=1.0), action_skip_ms=100)
     rig.step(T0)
