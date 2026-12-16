@@ -167,9 +167,11 @@ expected takeover the new chunk is the trajectory already being executed.
 the first handed-over row when there is no delay estimate yet), so the rows that
 are past on arrival do not shorten what is left to execute.
 
-With `takeover_mode: immediate` (always in stop-and-go) the rows before the skip
-boundary are dropped and the rest is played from the first row on arrival;
-`frozen` is the number of dropped rows and there is no deadline.
+With `takeover_mode: immediate` (always in stop-and-go) the rows are played from
+arrival and have no clock, so `action_skip_ms` is a fixed cut of the chunk's
+head: the rows whose own offset is below it are dropped, whatever `origin_lag`
+or `rtc_delay_bias_ms` say. `frozen` is the number of dropped rows and there is
+no deadline.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then

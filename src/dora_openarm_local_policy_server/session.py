@@ -211,8 +211,12 @@ class Session:
             if self.offsets_ns is not None:
                 times = [origin + offset for offset in self.offsets_ns]
             if self.skip_ms:
+                # Aligned rows are skipped by the clock, from the observation on. Rows
+                # played on arrival have no clock: there the skip is a fixed cut of the
+                # chunk's head, counted from row 0's own time whatever moved the origin.
                 # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
-                start_ns = observation_ns + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
+                base = origin if self.mode == "immediate" else observation_ns
+                start_ns = base + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
             if self.mode == "aligned" and estimate is not None:
                 # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
                 expected = arrival = sent_ns + round(

@@ -97,6 +97,24 @@ def test_aligned_rows_keep_their_own_times(ring):
     assert context.expected_ns is None
 
 
+def test_skip_of_rows_played_on_arrival_ignores_the_origin_lag(ring):
+    """On arrival the skip is a fixed cut of the head; by the clock it counts from the observation."""
+    lagged = {"origin_lag": 1.0}
+    rig = Rig(ring, FakeModel(**lagged), takeover_mode="immediate", action_skip_ms=100)
+    rig.step(T0)
+    rig.now = T0 + 120 * MS
+    _, action = rig.step(T0 + 100 * MS)
+    assert action["record"]["window_start"] == 3
+    assert action["metadata"]["row_timestamps_ns"][0] == 0
+    # Aligned: row 0 lies at the previous observation, so six rows are older than +100 ms.
+    rig = Rig(ring, FakeModel(**lagged), action_skip_ms=100)
+    rig.step(T0)
+    rig.now = T0 + 120 * MS
+    _, action = rig.step(T0 + 100 * MS)
+    assert action["record"]["window_start"] == 6
+    assert action["metadata"]["row_timestamps_ns"][0] == T0 + 6 * STEP
+
+
 def test_skip_keeps_at_least_that_much_frozen(ring):
     """A skip beyond the expected takeover freezes up to it and hands over from there."""
     settings = {"rtc_margin_ms": 10, "rtc_max_lateness_ms": 40}
