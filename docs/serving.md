@@ -35,7 +35,7 @@ variables and no command-line options.
 | `rtc_margin_ms` | 10 | added to the delay estimate for the expected takeover |
 | `rtc_max_lateness_ms` | null | a chunk taking over later than this after the expected takeover is rejected; null = never |
 | `rtc_delay_bias_ms` | 0 | moves row 0 earlier than the observation time |
-| `action_skip_ms` | 0 | rows meant for earlier than this long after the observation are not executed |
+| `action_skip_ms` | 0 | rows the model places less than this after its observation are not executed |
 | `action_window_size` | null | rows to execute; null = the rest of the chunk |
 | `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
 | `timing_log_every` | 1 | per-chunk console line; 0 = silent |
@@ -147,13 +147,16 @@ model takes a prior:
 
 1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`. It is a
    prediction of when the executor will have the chunk, not an appointment.
-2. *Skip boundary* = `observation time + action_skip_ms` (compared to the
-   microsecond, so 100 ms skips exactly three rows at 30 Hz). Rows before it are
-   not handed over.
-3. `frozen` = the number of rows whose time lies before the later of the two.
+2. *Skip*: the rows the model places less than `action_skip_ms` after its
+   observation are not handed over (compared to the microsecond, so 100 ms is
+   exactly three rows at 30 Hz with `action.offset` 0). This is measured on the
+   model's own time axis, so it is the same rows whatever `origin_lag`,
+   `rtc_delay_bias_ms` or `time_scale` do to their execution times.
+3. `frozen` = the number of rows that are skipped or lie before the expected
+   takeover, whichever is more.
    A model that asks for a prior is told this number; it is the first row the
    executor can still act on.
-4. The chunk goes to the executor from the skip boundary on, every row with its
+4. The chunk goes to the executor from the first row not skipped, every row with its
    own time. The executor takes over when the chunk arrives, or at the first
    handed-over row's time when that is still ahead, and skips rows already past.
 5. With `rtc_max_lateness_ms`, the executor is also given
@@ -167,11 +170,9 @@ expected takeover the new chunk is the trajectory already being executed.
 the first handed-over row when there is no delay estimate yet), so the rows that
 are past on arrival do not shorten what is left to execute.
 
-With `takeover_mode: immediate` (always in stop-and-go) the rows are played from
-arrival and have no clock, so `action_skip_ms` is a fixed cut of the chunk's
-head: the rows whose own offset is below it are dropped, whatever `origin_lag`
-or `rtc_delay_bias_ms` say. `frozen` is the number of dropped rows and there is
-no deadline.
+With `takeover_mode: immediate` (always in stop-and-go) the skipped rows are
+dropped and the rest is played from the first row on arrival; `frozen` is the
+number of skipped rows and there is no deadline.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then

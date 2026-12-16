@@ -23,7 +23,7 @@ class Config(BaseModel):
     start_timeout_sec: float = Field(600.0, gt=0)
     inference_mode: Literal["async", "stop-and-go"] = "async"
     infer_hz: float = Field(10.0, gt=0)
-    # Rows meant for earlier than this long after the observation are never executed.
+    # Rows the model places less than this after its observation are never executed.
     action_skip_ms: float = Field(0.0, ge=0)
     action_window_size: int | None = Field(None, gt=0)
     reset_gap: float | None = Field(1.0, ge=0)

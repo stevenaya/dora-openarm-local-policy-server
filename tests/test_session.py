@@ -97,22 +97,25 @@ def test_aligned_rows_keep_their_own_times(ring):
     assert context.expected_ns is None
 
 
-def test_skip_of_rows_played_on_arrival_ignores_the_origin_lag(ring):
-    """On arrival the skip is a fixed cut of the head; by the clock it counts from the observation."""
-    lagged = {"origin_lag": 1.0}
-    rig = Rig(ring, FakeModel(**lagged), takeover_mode="immediate", action_skip_ms=100)
+def test_skip_is_the_same_rows_whatever_moves_or_stretches_them(ring):
+    """The skip is measured on the model's own time axis: 100 ms at 30 Hz is three rows."""
+    for settings in (
+        {"takeover_mode": "immediate"},
+        {},
+        {"time_scale": 2.0},
+        {"rtc_delay_bias_ms": 30},
+    ):
+        rig = Rig(ring, FakeModel(origin_lag=1.0), action_skip_ms=100, **settings)
+        rig.step(T0)
+        rig.now = T0 + 120 * MS
+        _, action = rig.step(T0 + 100 * MS)
+        assert action["record"]["window_start"] == 3, settings
+    # A model whose row 0 lies one interval after the observation loses one row less.
+    rig = Rig(ring, FakeModel(offset=1.0), action_skip_ms=100)
     rig.step(T0)
     rig.now = T0 + 120 * MS
     _, action = rig.step(T0 + 100 * MS)
-    assert action["record"]["window_start"] == 3
-    assert action["metadata"]["row_timestamps_ns"][0] == 0
-    # Aligned: row 0 lies at the previous observation, so six rows are older than +100 ms.
-    rig = Rig(ring, FakeModel(**lagged), action_skip_ms=100)
-    rig.step(T0)
-    rig.now = T0 + 120 * MS
-    _, action = rig.step(T0 + 100 * MS)
-    assert action["record"]["window_start"] == 6
-    assert action["metadata"]["row_timestamps_ns"][0] == T0 + 6 * STEP
+    assert action["record"]["window_start"] == 2
 
 
 def test_skip_keeps_at_least_that_much_frozen(ring):
