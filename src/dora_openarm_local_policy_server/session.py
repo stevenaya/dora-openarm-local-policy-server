@@ -70,7 +70,6 @@ class RequestContext:
     request_id: str
     metadata: dict
     prompt: str
-    trial: object
     reset: bool
     reset_reason: str | None
     restart: bool
@@ -114,7 +113,7 @@ class Session:
         self.window_size = config.action_window_size
         self.generation = None
         self.reset_pending = self.first = True
-        self.trial_id = self.last_end = self.last_observation_ns = None
+        self.last_end = self.last_observation_ns = None
         self.last_params = None
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
@@ -149,7 +148,7 @@ class Session:
         if generation != self.generation:
             self.generation = generation
             self.reset_pending = self.first = True
-            self.last_end = self.trial_id = self.last_observation_ns = None
+            self.last_end = self.last_observation_ns = None
             self.timeline.clear()
             self._awaiting_receipt.clear()
         raw_skip = metadata.get("action_skip_ms")
@@ -159,16 +158,12 @@ class Session:
         self._validate_window(skip_ms, size)
         self.skip_ms, self.window_size = skip_ms, size
         prompt = prompt or self.prompt
-        trial = metadata.get("inference_trial_id", self.trial_id)
 
+        # The model is told to reset only for what it cannot see itself: a new episode
+        # and a long pause. The prompt is in every request; a change is the model's to judge.
         reason = None
         if self.reset_pending:
             reason = "request"
-        elif self.trial_id is not None and trial != self.trial_id:
-            reason = "trial"
-            self.first = True
-        elif prompt != self.prompt:
-            reason = "prompt"
         elif (
             not self.stop_and_go  # Waiting for execution is intentional in synchronous mode.
             and self.last_end is not None
@@ -273,7 +268,6 @@ class Session:
         meta = {
             "episode": metadata.get("episode_number"),
             "attempt": metadata.get("episode_attempt_id"),
-            "trial": trial,
         }
         request_id = uuid.uuid4().hex
         wire = protocol.build_request(
@@ -297,7 +291,6 @@ class Session:
             request_id=request_id,
             metadata=dict(metadata),
             prompt=prompt,
-            trial=trial,
             reset=reason is not None,
             reset_reason=reason,
             restart=restart,
@@ -323,7 +316,6 @@ class Session:
         protocol.check_reply(reply, context.request_id)
         self.last_end = time.monotonic()
         self.prompt = context.prompt
-        self.trial_id = context.trial
         if context.reset:
             self.reset_pending = False
         debug = reply.get("debug") or {}

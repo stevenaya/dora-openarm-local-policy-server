@@ -89,7 +89,7 @@ the model answers. `origin_lag` is described under [Takeover](#takeover).
                     "fields": [{"name": "position", "dtype": "<f4", "shape": [3, 16], "offset": 0}]}},
  "prior": {"actions": [[…]], "frozen": 3},
  "params": {},
- "meta": {"episode": 3, "attempt": "…", "trial": "…"}}
+ "meta": {"episode": 3, "attempt": "…"}}
 ```
 
 - `obs.t_ns` only when the card sets `observation.timestamp`; `state_history`
@@ -131,9 +131,11 @@ generation. Stop/Intervene disable output. Replies from older generations are
 discarded before any row is selected. Publication and the generation check share
 one lock. An in-flight model call is not cancelled.
 
-`reset: true` is sent on a new generation, a trial change, a prompt change, or
-after `reset_gap` idle seconds (not in stop-and-go). It is repeated until a reply
-has been accepted.
+`reset: true` is sent on a new generation or after `reset_gap` idle seconds (not
+in stop-and-go): the two things the model cannot see for itself. It is repeated
+until a reply has been accepted. A prompt change is not signalled. The prompt is
+in every request, so a model whose state depends on it compares the prompts
+itself; execution continues across the change, prior included.
 
 ## Takeover
 
@@ -184,7 +186,7 @@ node sent when nothing was handed over). The estimate is the first sample, then
 `0.9 × old + 0.1 × new`; after a change of `params` the next sample replaces it.
 
 A chunk is a *restart* — no prior, played from its first row on arrival, executor
-told to drop its trajectory — when it is the first of an episode or trial, in
+told to drop its trajectory — when it is the first of an episode, in
 stop-and-go, when the model asks for a prior and there is no delay estimate yet,
 when the executor's trajectory ends before the new chunk would arrive, when the
 frozen rows would
@@ -255,7 +257,7 @@ apply is null.
 | `params` | string | JSON of the `params` sent |
 | `prior` | list of list of float64 | `prior.actions` as sent; null without a prior |
 | `frozen` | int64 | `prior.frozen` |
-| `reset_reason` | string | why `reset` was sent (`request`, `trial`, `prompt`, `idle`); null when it was not |
+| `reset_reason` | string | why `reset` was sent (`request`, `idle`); null when it was not |
 | `restart_reason` | string | why the chunk was a restart; null when it was not |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
 | `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |

@@ -29,14 +29,15 @@ class Rig:
         self.session = Session(Config(**settings), card, clock=lambda: self.now)
 
     def step(
-        self, observation_ns, *, latency_ns=50 * MS, generation=1, send=True, **metadata
+        self, observation_ns, *, latency_ns=50 * MS, generation=1, send=True,
+        prompt="task", **metadata
     ):
         """Send one observation through prepare, the model and complete."""
         written = self.ring.write(make_observation(), make_metadata(observation_ns))
         context = self.session.prepare(
             generation,
             make_metadata(observation_ns, **metadata),
-            "task",
+            prompt,
             written.store,
             written.fields,
         )
@@ -341,22 +342,17 @@ def test_stop_and_go_is_always_immediate(ring):
     assert action["metadata"]["row_timestamps_ns"][0] == 0 and rig.session.gated
 
 
-def test_reset_on_trial_and_prompt_change_and_new_episode(ring):
-    """Reset the model on a new episode or trial and restart execution."""
+def test_a_new_episode_resets_and_restarts_but_a_prompt_change_continues(ring):
+    """Reset the model only for what it cannot see; the prompt is in every request."""
     rig = Rig(ring, FakeModel(timestamp=True))
-    context, _ = rig.step(T0, inference_trial_id="one")
+    context, _ = rig.step(T0)
     assert context.reset_reason == "request" and context.wire["obs"]["t_ns"] == T0
-    context, _ = rig.step(T0 + 1, inference_trial_id="one")
-    assert context.reset_reason is None and not context.restart
-    context, action = rig.step(T0 + 2, inference_trial_id="two")
-    assert (
-        context.reset_reason == "trial"
-        and context.restart
-        and action["metadata"]["reset"]
-    )
-    assert context.wire["meta"]["trial"] == "two"
-    context, _ = rig.step(T0 + 3, generation=2, inference_trial_id="two")
-    assert context.reset_reason == "request" and context.restart
+    context, action = rig.step(T0 + 1, prompt="another task")
+    assert context.wire["obs"]["prompt"] == "another task"
+    assert context.reset_reason is None and not context.wire["reset"]
+    assert not context.restart and not action["metadata"]["reset"]
+    context, action = rig.step(T0 + 2, generation=2, prompt="another task")
+    assert context.reset_reason == "request" and context.restart and action["metadata"]["reset"]
 
 
 def test_error_reply_and_wrong_id(ring):
