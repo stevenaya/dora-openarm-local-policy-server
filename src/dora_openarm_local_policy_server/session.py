@@ -100,8 +100,10 @@ class Session:
         """Fix the takeover mode from the settings and the model card."""
         self.config, self.card, self.clock = config, card, clock
         self.stop_and_go = config.inference_mode == "stop-and-go"
-        # Wait for the executor's receipt of the previous chunk before the next request.
-        self.gated = self.stop_and_go or card.wants_prior
+        # Wait for the executor's receipt of every chunk before the next request: the
+        # prior is cut from the plan that receipt reports. A restart chunk is always
+        # waited for.
+        self.gated = card.wants_prior
         self.mode = "immediate" if self.stop_and_go else config.takeover_mode
         # Chunks are timed against the running plan and may be given a prior.
         self.follows_plan = self.mode == "aligned"
@@ -129,16 +131,17 @@ class Session:
         self.skip_ms = config.action_skip_ms
         self.window_size = config.action_window_size
         self.generation = None
-        self.reset_pending = self.first = True
+        self.reset_pending = True
         self.last_end = self.last_observation_ns = None
         self.last_params = None
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
         self.timeline = timing.Timeline()
-        # The executor's control period, and when its plan was played to the end
-        # (None while a plan is running): both as its receipts report them.
-        self.period_ns = self.rest_ns = None
-        self.waiting = False
+        # The executor's control period, as its receipts report it.
+        self.period_ns = None
+        # Since when the arm has been at rest: the time the executor reported its plan
+        # completed, 0 before the episode's first plan. None while a plan is running.
+        self.rest_ns = 0
         # Why no chunk could be in time, kept for the restart that follows the wait.
         self.waited_for = None
         self._awaiting_receipt = {}
@@ -155,7 +158,11 @@ class Session:
                     receipt["plan_positions"],
                 )
                 self.rest_ns = None
-            elif status == "completed" and (chunk_id or "") == self.timeline.chunk_id:
+            elif (
+                status == "completed"
+                and not self.timeline.empty
+                and (chunk_id or "") == self.timeline.chunk_id
+            ):
                 self.rest_ns = int(receipt["timestamp_ns"])
             if not chunk_id or status not in {"adopted", "rejected"}:
                 continue
@@ -164,27 +171,26 @@ class Session:
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
 
-    def _wait(self, why, cause=True):
-        """Ask nothing of the model for this observation; say so once."""
-        if not self.waiting:
+    def _wait(self, why):
+        """No chunk can take over the running plan in time: ask nothing until it has ended."""
+        if self.waited_for is None:
             LOGGER.info("No request until the running plan has ended: %s", why)
-        self.waiting = True
-        if cause and self.waited_for is None:
             self.waited_for = why
 
     def prepare(self, generation, metadata, prompt, store, fields):
         """Decide reset, takeover and prior for one observation; no model or image work.
 
-        Returns None when no chunk computed from this observation could take
-        over the running plan in time. The node then waits: once the executor
-        reports the plan completed, the first later observation starts afresh.
+        Returns None when nothing is asked of the model for this observation.
+        While a plan is running that is the case in stop-and-go, and when no
+        chunk could take over in time. Once the executor reports the plan
+        completed, the first observation taken after that starts afresh.
         """
         if generation != self.generation:
             self.generation = generation
-            self.reset_pending = self.first = True
+            self.reset_pending = True
             self.last_end = self.last_observation_ns = None
             self.timeline.clear()
-            self.rest_ns = self.waited_for = None
+            self.rest_ns, self.waited_for = 0, None
             self._awaiting_receipt.clear()
         prompt = prompt or self.prompt
 
@@ -210,24 +216,23 @@ class Session:
         sent_ns = self.clock()
         estimate = self.delay.value_ns
         # A restart shows the model no prior and plays the chunk from its first row on
-        # arrival. It is for an arm at rest, or for a chunk that cannot be timed yet.
+        # arrival. It is what an arm at rest gets, from an observation taken at rest.
         restart_reason = None
-        if self.first:
-            restart_reason = "first chunk"
-        elif self.stop_and_go:
-            restart_reason = "stop-and-go"
-        elif self.follows_plan and self.rest_ns is not None:
+        if self.rest_ns is not None:
             if observation_ns <= self.rest_ns:
-                self._wait(
-                    "the observation is from before the arm came to rest", cause=False
-                )
-                return None
-            restart_reason = "plan ended"
-            if self.waited_for is not None:
-                restart_reason += f" (waited: {self.waited_for})"
-        elif self.card.wants_prior and self.timeline.empty:
-            restart_reason = "no plan adopted yet"
+                return None  # The arm was still moving in this observation.
+            if self.timeline.empty:
+                restart_reason = "first chunk"
+            elif self.stop_and_go:
+                restart_reason = "stop-and-go"
+            else:
+                restart_reason = "plan ended"
+                if self.waited_for is not None:
+                    restart_reason += f" (waited: {self.waited_for})"
+        elif self.stop_and_go:
+            return None  # Every chunk is played to its end.
         elif self.card.wants_prior and estimate is None:
+            # The plan is running, but nothing says when a chunk would take over.
             restart_reason = "no delay estimate yet"
         restart = restart_reason is not None
         # ``origin`` is the instant the rows' offsets count from: the observation time,
@@ -282,7 +287,7 @@ class Session:
                     self._wait("every row of a new chunk would be frozen")
                     return None
                 prior, based_on = sampled.tolist(), self.timeline.chunk_id
-        self.waiting, self.waited_for = False, None
+        self.waited_for = None
 
         timestamps = metadata.get("history_timestamps")
         if not isinstance(timestamps, (list, tuple)):
@@ -470,7 +475,7 @@ class Session:
     def sent(self, response):
         """Consume the first window only after a nonempty current result was published."""
         if response["positions"]:
-            self.first = self.reset_pending = False
+            self.reset_pending = False
             self._awaiting_receipt[response["metadata"]["chunk_id"]] = response[
                 "sent_ns"
             ]

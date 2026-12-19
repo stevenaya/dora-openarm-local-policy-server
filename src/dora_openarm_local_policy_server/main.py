@@ -32,9 +32,7 @@ from dora_openarm_local_policy_server.shm_ring import (
 from dora_openarm_local_policy_server import config as node_config
 from dora_openarm_local_policy_server.protocol import check_reply, parse_handshake
 from dora_openarm_local_policy_server.session import RECORD_TYPE, Session
-from dora_openarm_local_policy_server.execution import (
-    accept_receipt, fresh_observation, reset_execution, wait_for_execution,
-)
+from dora_openarm_local_policy_server.execution import accept_receipt, reset_execution
 
 
 LOGGER = logging.getLogger(__name__)
@@ -262,7 +260,6 @@ def _connect_ready(sock, path, timeout, stopped):
 def _main_dora(sock, *, config, shm_writer):
     state = _new_prepare_state()
     state["timing_every"] = config.loop_timing_log_every
-    stop_and_go = config.inference_mode == "stop-and-go"
     node = dora.Node()
     cond = threading.Condition()
     stopped = threading.Event()
@@ -277,9 +274,6 @@ def _main_dora(sock, *, config, shm_writer):
         "receipts": [],
         "attempt_id": None,
         "waiting_chunk": None,
-        "stop_and_go": stop_and_go,
-        "gated": stop_and_go,
-        "observation_after_ns": None,
     }
 
     def reader_loop():
@@ -348,8 +342,6 @@ def _main_dora(sock, *, config, shm_writer):
                         shared["latest"] = None
                         reset_execution(shared)
                     shared["generation"] = generation
-                    if not fresh_observation(shared, event["metadata"]):
-                        continue
                     latest = shared["latest"]
                     protected = {
                         shared["in_flight_resource"],
@@ -366,8 +358,7 @@ def _main_dora(sock, *, config, shm_writer):
                     protected,
                 )
                 with cond:
-                    if (shared["active"] and shared["generation"] == generation
-                            and fresh_observation(shared, prepared.metadata)):
+                    if shared["active"] and shared["generation"] == generation:
                         shared["latest"] = prepared
                         cond.notify()
         except BaseException as exc:
@@ -400,7 +391,6 @@ def _main_dora(sock, *, config, shm_writer):
                 if stopped.is_set():
                     return
                 shm_writer.slot_count = handshake.shm_slot_count
-                shared["gated"] = session.gated
                 print(
                     f"Policy model: {handshake.card.name}, input mode: {handshake.input_mode}, "
                     f"SHM slots: {shm_writer.slot_count}, takeover: {session.mode}, "
@@ -494,8 +484,9 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             if not dropped_stale:
                 actions = session.complete(context, result, received_ns)
                 actions["record"]["observation_id"] = prepared.observation_id
-                if actions["positions"]:
-                    wait_for_execution(shared, context.request_id, context.restart)
+                if actions["positions"] and (session.gated or context.restart):
+                    # No request while the executor has not answered this chunk.
+                    shared["waiting_chunk"] = context.request_id
                 if _send_actions(node, actions):
                     session.sent(actions)
                 _send_record(node, actions)

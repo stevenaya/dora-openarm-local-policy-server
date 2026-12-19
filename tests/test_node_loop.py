@@ -8,7 +8,7 @@ import threading
 import pyarrow as pa
 import pytest
 
-from conftest import make_metadata, make_observation
+from conftest import make_metadata, make_observation, receipt_for
 from dora_openarm_local_policy_server import main as bridge
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel, serve_connection
@@ -58,9 +58,9 @@ class Node:
             self.events.put({"type": "STOP"})
 
 
-def run(monkeypatch, tmp_path, handler, **settings):
+def run(monkeypatch, tmp_path, handler, node=None, **settings):
     """Run the node's loop against ``handler`` serving one socket connection."""
-    node = Node()
+    node = node or Node()
     monkeypatch.setattr(bridge.dora, "Node", lambda: node)
     path = str(tmp_path / "policy.sock")
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -195,3 +195,63 @@ def test_model_error_text_reaches_the_status(monkeypatch, tmp_path):
         "error",
         "engine exploded",
     )
+
+
+class PlayingNode(Node):
+    """An executor that adopts the first chunk and reports it completed 50 ms after T0."""
+
+    def send_output(self, name, values, metadata):
+        """Answer the first chunk with its receipts and observations around its end."""
+        self.outputs.append((name, values, metadata))
+        if name == "status":
+            super().send_output(name, values, metadata)
+            self.outputs.pop()
+        elif name == "actions" and not self.played:
+            self.played = True
+            chunk_id = metadata["chunk_id"]
+            completed = {"chunk_id": chunk_id, "status": "completed", "timestamp_ns": T0 + 50}
+            for kind, value in (
+                ("receipt", receipt_for(chunk_id, T0 + 5, [[0.0] * 16] * 3)),
+                ("observation", T0 + 10),  # the arm is moving
+                ("receipt", completed),
+                ("observation", T0 + 40),  # taken before the arm came to rest
+                ("observation", T0 + 60),
+            ):
+                self.events.put(
+                    {
+                        "type": "INPUT",
+                        "id": kind,
+                        "value": make_observation()
+                        if kind == "observation"
+                        else pa.array([value]),
+                        "metadata": make_metadata(value)
+                        if kind == "observation"
+                        else {"episode_attempt_id": "attempt"},
+                    }
+                )
+        elif name == "record" and len(self.records) == 2:
+            self.events.put({"type": "STOP"})
+
+    played = False
+
+    @property
+    def records(self):
+        """Every request record published so far."""
+        return [output for output in self.outputs if output[0] == "record"]
+
+
+def test_stop_and_go_asks_again_only_from_an_observation_at_rest(monkeypatch, tmp_path):
+    """The second request waits for the completed receipt and an observation after it."""
+    model = FakeModel(horizon=3, timestamp=True)
+    node, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=PlayingNode(),
+        inference_mode="stop-and-go",
+        infer_hz=1000,
+    )
+    assert error is None
+    assert [request["obs"]["t_ns"] for request in model.requests] == [T0, T0 + 60]
+    second = node.records[-1][1].to_pylist()[0]
+    assert second["restart_reason"] == "stop-and-go"

@@ -196,20 +196,30 @@ are past on arrival do not shorten what is left to execute.
 
 With `takeover_mode: immediate` (always in stop-and-go) the skipped rows are
 dropped and the rest is played from the first row on arrival; `frozen` is the
-number of skipped rows, there is no deadline and the node never waits for the
-plan to end. A model with a prior cannot be run this way asynchronously: the
-node stops at startup.
+number of skipped rows and there is no deadline. A model with a prior cannot be
+run this way asynchronously: the node stops at startup.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then
 `0.9 × old + 0.1 × new`; after a change of `params` the next sample replaces it.
 
-A chunk is a *restart* — no prior, played from its first row on arrival, marked
-`reset: true` for the executor — when it is the first of an episode, in
-stop-and-go, when the running plan has ended (above), or when the model asks
-for a prior and no plan has been adopted or there is no delay estimate yet. The
-first-chunk restart is used up only by actions that were actually published.
-The next request always waits for the executor's receipt of a restart chunk.
+**The arm at rest.** The node keeps one fact about the executor: whether a plan
+is running or the arm is at rest, and since when. It is at rest before the
+episode's first plan and from the time a `completed` receipt reports the
+newest plan played to its end; an `adopted` receipt means a plan is running.
+
+- At rest, the next chunk is a *restart*: no prior, played from its first row
+  on arrival, marked `reset: true` for the executor. It is computed from the
+  first observation taken after the arm came to rest; earlier ones are passed
+  over. This is the first chunk of an episode, the chunk after a plan that ran
+  out, and every chunk in stop-and-go.
+- While a plan is running, stop-and-go asks nothing, and asynchronous inference
+  asks for chunks that take over the plan as described above.
+
+The only restart sent while a plan is running is for a model with a prior when
+there is no delay estimate yet. A restart is repeated until the executor has
+adopted a chunk, and the next request always waits for the executor's receipt
+of a restart chunk.
 
 What the executor is sent, by setting:
 
@@ -246,10 +256,10 @@ plans into one trajectory for the prior, takes its delay samples from the
 has been played to its end. A receipt whose `episode_attempt_id` is not
 the node's current one is ignored.
 
-When the model takes a prior or in stop-and-go, and after every restart chunk,
-the next request waits for the previous chunk's receipt. Asynchronous inference continues on `adopted` or
-`rejected`; stop-and-go continues only on `completed` (or `rejected`) and then
-requires an observation newer than that receipt's `timestamp_ns`. No timeout switches modes.
+When the model takes a prior, and after every restart chunk, the next request
+waits for the previous chunk's receipt (`adopted` or `rejected`). Stop-and-go then asks
+again only once the plan is `completed`, from an observation newer than that
+receipt's `timestamp_ns`. No timeout switches modes.
 
 ## Shared-memory ring
 

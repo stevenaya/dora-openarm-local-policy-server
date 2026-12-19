@@ -47,6 +47,12 @@ class Rig:
             self.session.sent(action)
         return context, action
 
+    def start(self):
+        """Play the episode's first chunk: asked for at T0, adopted 60 ms later."""
+        first, _ = self.step(T0)
+        self.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+        return first
+
     def prepare(self, observation_ns):
         """Only decide what to ask for this observation; None when nothing is asked."""
         return self.session.prepare(1, make_metadata(observation_ns), "task", {}, [])
@@ -88,7 +94,7 @@ def test_first_chunk_restarts_and_plays_on_arrival(ring):
 def test_aligned_rows_keep_their_own_times(ring):
     """Place rows on the observation's clock and leave out the skipped ones."""
     rig = Rig(ring, action_skip_ms=2 * STEP / 1e6, action_window_size=10)
-    rig.step(T0)
+    rig.start()
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 80 * MS)
     assert rig.session.mode == "aligned" and context.wire["reset"] is False
@@ -97,9 +103,8 @@ def test_aligned_rows_keep_their_own_times(ring):
     assert (
         metadata["row_timestamps_ns"][0] == T0 + 80 * MS + 2 * STEP
     )  # observation + skipped rows
-    # No receipt yet, so no delay estimate: nothing is expected and nothing can be late.
-    assert len(action["positions"]) == 10 and "takeover_deadline_ns" not in metadata
-    assert context.expected_ns is None
+    # Ten rows from the one in force at the expected takeover, here the first handed over.
+    assert context.expected_ns == T0 + 172 * MS and len(action["positions"]) == 10
 
 
 def test_skip_counts_execution_time_from_the_models_own_origin(ring):
@@ -112,13 +117,13 @@ def test_skip_counts_execution_time_from_the_models_own_origin(ring):
         ({"time_scale": 2.0, "takeover_mode": "immediate"}, 2),
     ):
         rig = Rig(ring, FakeModel(origin_lag=1.0), action_skip_ms=100, **settings)
-        rig.step(T0)
+        rig.start()
         rig.now = T0 + 120 * MS
         _, action = rig.step(T0 + 100 * MS)
         assert action["record"]["window_start"] == rows, settings
     # A model whose row 0 lies one interval after the observation loses one row less.
     rig = Rig(ring, FakeModel(offset=1.0), action_skip_ms=100)
-    rig.step(T0)
+    rig.start()
     rig.now = T0 + 120 * MS
     _, action = rig.step(T0 + 100 * MS)
     assert action["record"]["window_start"] == 2
@@ -300,7 +305,7 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
 def test_observation_latency_moves_row_zero_back(ring):
     """Move row 0 earlier by the configured observation latency."""
     rig = Rig(ring, observation_latency_ms=30)
-    rig.step(T0)
+    rig.start()
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 80 * MS)
     assert context.origin_ns == T0 + 50 * MS
@@ -327,7 +332,7 @@ def test_card_offset_moves_every_row(ring):
     assert action["record"]["action_timestamps_ns"][0] == observation_ns + STEP
 
     early = Rig(ring, FakeModel(offset=-1.5), takeover_mode="aligned")
-    early.step(T0)
+    early.start()
     early.now = T0 + 100 * MS
     _, action = early.step(T0 + 90 * MS)
     # Rows meant for before the observation are not handed over.
@@ -365,7 +370,7 @@ def test_reply_dt_and_missing_timing(ring):
     assert action["metadata"]["row_timestamps_ns"] == [0, STEP, round(2e9 / 30)]
     # A reply's own times win over the card and are counted from the observation.
     declared = Rig(ring, FakeModel(horizon=2), takeover_mode="aligned")
-    declared.step(T0)
+    declared.start()
     context = declared.session.prepare(1, make_metadata(T0 + 90 * MS), "task", {}, [])
     reply = {"id": context.request_id, "actions": [[0.0] * 16] * 3}
     with pytest.raises(ValueError, match="the model card declares 2"):
@@ -385,11 +390,18 @@ def test_stop_and_go_is_always_immediate(ring):
     """Keep stop-and-go immediate and without a prior."""
     rig = Rig(ring, FakeModel(prior=True), inference_mode="stop-and-go")
     first, _ = rig.step(T0)
-    rig.adopt(first.request_id, T0 + 10 * MS, 1.0, received_ns=T0 + 10 * MS)
+    rig.adopt(first.request_id, T0 + 10 * MS, 1.0, rows=10, received_ns=T0 + 10 * MS)
+    # Nothing is asked while the chunk is played, nor from an observation that shows it.
     rig.now = T0 + 100 * MS
+    assert rig.prepare(T0 + 30 * MS) is None
+    rig.session.observe_receipts(
+        [{"chunk_id": first.request_id, "status": "completed", "timestamp_ns": T0 + 46 * MS}]
+    )
+    assert rig.prepare(T0 + 46 * MS) is None
     context, action = rig.step(T0 + 90 * MS)
-    assert "prior" not in context.wire and action["metadata"]["reset"] is True
-    assert action["metadata"]["row_timestamps_ns"][0] == 0 and rig.session.gated
+    assert context.restart_reason == "stop-and-go" and "prior" not in context.wire
+    assert action["metadata"]["reset"] is True
+    assert action["metadata"]["row_timestamps_ns"][0] == 0
 
 
 def test_a_new_episode_resets_and_restarts_but_a_prompt_change_continues(ring):
@@ -397,6 +409,7 @@ def test_a_new_episode_resets_and_restarts_but_a_prompt_change_continues(ring):
     rig = Rig(ring, FakeModel(timestamp=True))
     context, _ = rig.step(T0)
     assert context.reset_reason == "request" and context.wire["obs"]["t_ns"] == T0
+    rig.adopt(context.request_id, T0, 1.0)
     context, action = rig.step(T0 + 1, prompt="another task")
     assert context.wire["obs"]["prompt"] == "another task"
     assert context.reset_reason is None and not context.wire["reset"]
