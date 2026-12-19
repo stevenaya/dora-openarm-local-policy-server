@@ -139,12 +139,6 @@ class Session:
         self.waiting = False
         self._awaiting_receipt = {}
 
-    def _validate_window(self, skip_ms, size):
-        if not 0 <= skip_ms < float("inf") or (size is not None and size <= 0):
-            raise ValueError("Action window requires skip >= 0 and size > 0 (or None)")
-        if self.stop_and_go and skip_ms != 0:
-            raise ValueError("stop-and-go requires action_skip_ms = 0")
-
     def observe_receipts(self, receipts):
         """Fold executor receipts into the trajectory and the delay estimate."""
         for receipt in receipts:
@@ -186,12 +180,6 @@ class Session:
             self.timeline.clear()
             self.rest_ns = None
             self._awaiting_receipt.clear()
-        raw_skip = metadata.get("action_skip_ms")
-        skip_ms = self.skip_ms if raw_skip is None else float(raw_skip)
-        size = metadata.get("action_window_size", self.window_size)
-        size = None if size is None else int(size)
-        self._validate_window(skip_ms, size)
-        self.skip_ms, self.window_size = skip_ms, size
         prompt = prompt or self.prompt
 
         # The model is told to reset only for what it cannot see itself: a new episode
