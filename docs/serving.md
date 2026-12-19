@@ -234,12 +234,13 @@ A restart chunk is of the last kind whatever the settings.
 
 ## Executor contract
 
-`actions` output: Arrow `list<float32>`, one row per handed-over action, with
+`actions` output: an Arrow struct array, one row per handed-over action:
+`timestamp_ns` (int64; starting at 0 = play from arrival) and `action`
+(`list<float32>`). The metadata labels the chunk as a whole:
 
 | Metadata | Meaning |
 | --- | --- |
 | `chunk_id` | the request id |
-| `row_timestamps_ns` | one time per row; starting at 0 = play from arrival |
 | `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
 | `reset` | `true`: the chunk was not computed from the running plan (a restart) |
 | `based_on_chunk_id` | the plan the prior was sampled from |

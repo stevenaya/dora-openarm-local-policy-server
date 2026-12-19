@@ -156,11 +156,18 @@ def _serialize_request(prepared, context):
 
 
 def _send_actions(node, actions):
+    """Publish the chunk for the executor: one row per action, each with its time."""
     if not actions["positions"]:
         return False
     node.send_output(
         "actions",
-        pa.array(actions["positions"], type=pa.list_(pa.float32())),
+        pa.StructArray.from_arrays(
+            [
+                pa.array(actions["timestamps_ns"], type=pa.int64()),
+                pa.array(actions["positions"], type=pa.list_(pa.float32())),
+            ],
+            names=["timestamp_ns", "action"],
+        ),
         dict(actions["metadata"]),
     )
     return True

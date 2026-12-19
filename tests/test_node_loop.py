@@ -131,14 +131,16 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
     name, values, metadata = next(
         output for output in node.outputs if output[0] == "actions"
     )
-    assert values.type == pa.list_(pa.float32()) and len(values) == 3
-    assert values[0].as_py() == pytest.approx(
+    # One row per action, each with its time; the metadata only labels the chunk.
+    assert values.type == pa.struct(
+        [("timestamp_ns", pa.int64()), ("action", pa.list_(pa.float32()))]
+    )
+    assert values.field("timestamp_ns").to_pylist() == [0, 33333333, 66666666]
+    assert values.field("action")[0].as_py() == pytest.approx(
         [0.5] * 16
     )  # the stand-in model holds the pose
-    assert (
-        metadata["row_timestamps_ns"] == [0, 33333333, 66666666]
-        and metadata["reset"] is True
-    )
+    assert set(metadata) == {"chunk_id", "reset", "episode_attempt_id"}
+    assert metadata["reset"] is True
     assert metadata["chunk_id"] == request["id"]
     assert all(value is not None for value in metadata.values())
     # The reply is recorded once, after the chunk went to the executor.

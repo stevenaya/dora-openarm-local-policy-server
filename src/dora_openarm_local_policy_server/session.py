@@ -403,7 +403,7 @@ class Session:
             if context.metadata.get(key) is not None
         }
         metadata["reset"] = bool(context.restart and rows)
-        selected, action_times, window_start = [], [], 0
+        selected, row_times, action_times, window_start = [], [], [], 0
         if rows:
             offsets = self._row_offsets(reply.get("dt_ns"), rows)
             action_times = [context.origin_ns + offset for offset in offsets]
@@ -418,7 +418,7 @@ class Session:
             row_times = chosen.row_timestamps_ns
             selected = full[chosen.start : chosen.start + len(row_times)]
             window_start = chosen.start
-            metadata.update(chunk_id=context.request_id, row_timestamps_ns=row_times)
+            metadata["chunk_id"] = context.request_id
             deadline = context.plan_end_ns
             lateness = self.config.rtc_max_lateness_ms
             if context.prior is not None and lateness is not None:
@@ -467,6 +467,8 @@ class Session:
         }
         response = {
             "positions": selected,
+            # One time per handed-over row; starting at 0 = played from arrival.
+            "timestamps_ns": row_times,
             "metadata": metadata,
             "timing": dict(debug.get("timing") or {}),
             "record": record,

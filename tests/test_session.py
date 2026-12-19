@@ -83,7 +83,7 @@ def test_first_chunk_restarts_and_plays_on_arrival(ring):
     }
     metadata = action["metadata"]
     assert metadata["reset"] is True and metadata["chunk_id"] == context.request_id
-    assert metadata["row_timestamps_ns"][:3] == [0, STEP, 2 * STEP]
+    assert action["timestamps_ns"][:3] == [0, STEP, 2 * STEP]
     assert (
         "takeover_deadline_ns" not in metadata and "based_on_chunk_id" not in metadata
     )
@@ -101,7 +101,7 @@ def test_aligned_rows_keep_their_own_times(ring):
     metadata = action["metadata"]
     assert metadata["reset"] is False and action["record"]["window_start"] == 2
     assert (
-        metadata["row_timestamps_ns"][0] == T0 + 80 * MS + 2 * STEP
+        action["timestamps_ns"][0] == T0 + 80 * MS + 2 * STEP
     )  # observation + skipped rows
     # Ten rows from the one in force at the expected takeover, here the first handed over.
     assert context.expected_ns == T0 + 172 * MS and len(action["positions"]) == 10
@@ -143,7 +143,7 @@ def test_skip_keeps_at_least_that_much_frozen(ring):
     assert context.expected_ns == rig.now + 72 * MS
     assert context.frozen == context.wire["prior"]["frozen"] == 6
     first_row = observation_ns + 6 * STEP
-    assert action["metadata"]["row_timestamps_ns"][0] == first_row
+    assert action["timestamps_ns"][0] == first_row
     assert action["record"]["window_start"] == 6
     # The executor waits for that row, so lateness counts from it.
     assert action["metadata"]["takeover_deadline_ns"] == first_row + 40 * MS
@@ -187,7 +187,7 @@ def test_expected_takeover_with_prior(ring):
         metadata["based_on_chunk_id"] == first.request_id and metadata["reset"] is False
     )
     # The whole chunk is handed over; the executor takes over on arrival and skips the past.
-    assert metadata["row_timestamps_ns"][0] == observation_ns
+    assert action["timestamps_ns"][0] == observation_ns
     assert action["record"]["window_start"] == 0 and len(action["positions"]) == 48
     # The stand-in model froze the prefix, so those rows are the old trajectory.
     assert action["positions"][2][0] == pytest.approx(prior["actions"][2][0])
@@ -239,7 +239,7 @@ def test_a_chunk_that_cannot_be_in_time_waits_for_the_plan_to_end(ring, prior):
     assert "prior" not in context.wire
     assert not context.wire["reset"]  # the model is not told to forget anything
     metadata = action["metadata"]
-    assert metadata["reset"] is True and metadata["row_timestamps_ns"][0] == 0
+    assert metadata["reset"] is True and action["timestamps_ns"][0] == 0
     assert "takeover_deadline_ns" not in metadata
     if not prior:
         return
@@ -294,7 +294,7 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
     """Stretch row times and the prior's grid by the time scale."""
     rig = Rig(ring, FakeModel(prior=True), time_scale=2.0, takeover_mode="aligned")
     first, action = rig.step(T0)
-    assert action["metadata"]["row_timestamps_ns"][1] == 2 * STEP
+    assert action["timestamps_ns"][1] == 2 * STEP
     rig.adopt(first.request_id, T0 + 10 * MS, 0.0, rows=1000, received_ns=T0 + 10 * MS)
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 90 * MS)
@@ -304,8 +304,8 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
         0.001 * (2 * STEP) / (4 * MS), rel=1e-3
     )
     assert (
-        action["metadata"]["row_timestamps_ns"][1]
-        - action["metadata"]["row_timestamps_ns"][0]
+        action["timestamps_ns"][1]
+        - action["timestamps_ns"][0]
         == 2 * STEP
     )
     assert action["metadata"]["takeover_deadline_ns"] == context.expected_ns
@@ -318,7 +318,7 @@ def test_observation_latency_moves_row_zero_back(ring):
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 80 * MS)
     assert context.origin_ns == T0 + 50 * MS
-    assert action["metadata"]["row_timestamps_ns"][0] == T0 + 50 * MS
+    assert action["timestamps_ns"][0] == T0 + 50 * MS
 
 
 def test_card_offset_moves_every_row(ring):
@@ -336,7 +336,7 @@ def test_card_offset_moves_every_row(ring):
     assert prior["actions"][0][0] == pytest.approx(
         1.0 + 0.001 * (120 * MS + STEP) / (4 * MS), abs=1e-4
     )
-    assert action["metadata"]["row_timestamps_ns"][0] == observation_ns + STEP
+    assert action["timestamps_ns"][0] == observation_ns + STEP
     assert action["record"]["window_start"] == 0
     assert action["record"]["action_timestamps_ns"][0] == observation_ns + STEP
 
@@ -346,7 +346,7 @@ def test_card_offset_moves_every_row(ring):
     _, action = early.step(T0 + 90 * MS)
     # Rows meant for before the observation are not handed over.
     assert action["record"]["window_start"] == 2
-    assert action["metadata"]["row_timestamps_ns"][:2] == [
+    assert action["timestamps_ns"][:2] == [
         T0 + 90 * MS + round(0.5 * STEP),
         T0 + 90 * MS + round(1.5 * STEP),
     ]
@@ -367,7 +367,7 @@ def test_card_row_times_need_not_be_even(ring):
     assert rows == pytest.approx(
         [1.0 + 0.001 * (30 * MS + offset) / (4 * MS) for offset in offsets], abs=1e-4
     )
-    assert action["metadata"]["row_timestamps_ns"] == [
+    assert action["timestamps_ns"] == [
         observation_ns + offset for offset in offsets
     ]
 
@@ -376,7 +376,7 @@ def test_reply_dt_and_missing_timing(ring):
     """Use the reply's own row offsets, and fail when no timing exists at all."""
     rig = Rig(ring, FakeModel(reply_dt=True, horizon=3))
     _, action = rig.step(T0)
-    assert action["metadata"]["row_timestamps_ns"] == [0, STEP, round(2e9 / 30)]
+    assert action["timestamps_ns"] == [0, STEP, round(2e9 / 30)]
     # A reply's own times win over the card and are counted from the observation.
     declared = Rig(ring, FakeModel(horizon=2), takeover_mode="aligned")
     declared.start()
@@ -387,7 +387,7 @@ def test_reply_dt_and_missing_timing(ring):
     reply["dt_ns"] = [-5 * MS, 20 * MS, 60 * MS]
     action = declared.session.complete(context, reply, T0)
     # The row 5 ms before the observation is left out.
-    assert action["metadata"]["row_timestamps_ns"] == [T0 + 110 * MS, T0 + 150 * MS]
+    assert action["timestamps_ns"] == [T0 + 110 * MS, T0 + 150 * MS]
     context = rig.session.prepare(1, make_metadata(T0 + 1), "task", {}, [])
     with pytest.raises(ValueError, match="No action timing"):
         rig.session.complete(
@@ -410,7 +410,7 @@ def test_stop_and_go_is_always_immediate(ring):
     context, action = rig.step(T0 + 90 * MS)
     assert context.restart_reason == "stop-and-go" and "prior" not in context.wire
     assert action["metadata"]["reset"] is True
-    assert action["metadata"]["row_timestamps_ns"][0] == 0
+    assert action["timestamps_ns"][0] == 0
 
 
 def test_a_new_episode_resets_and_restarts_but_a_prompt_change_continues(ring):
@@ -455,7 +455,6 @@ def test_record_of_every_reply(ring):
         "episode_attempt_id",
         "reset",
         "chunk_id",
-        "row_timestamps_ns",
     }
     assert set(two["metadata"]) - set(one["metadata"]) == {
         "takeover_deadline_ns",
