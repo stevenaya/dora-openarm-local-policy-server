@@ -32,9 +32,9 @@ variables and no command-line options.
 | `prompt` | `""` | used when the observation carries no prompt |
 | `time_scale` | 1.0 | execution interval = model interval × this |
 | `takeover_mode` | `aligned` | `aligned`: every row at its own time; `immediate`: played from arrival |
-| `rtc_margin_ms` | 10 | added to the delay estimate for the expected takeover |
+| `takeover_margin_ms` | 10 | added to the delay estimate for the expected takeover |
 | `rtc_max_lateness_ms` | 0 | models with a prior only: a chunk taking over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
-| `rtc_delay_bias_ms` | 0 | moves row 0 earlier than the observation time |
+| `observation_latency_ms` | 0 | how much older than its timestamp the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
 | `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
 | `action_window_size` | null | rows to execute; null = the rest of the chunk |
 | `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
@@ -142,7 +142,7 @@ itself; execution continues across the change, prior included.
 Row `i` of a chunk belongs at `origin + time_scale × offset i`, where the offsets
 are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or `dt_ns[i]`). The
 origin is the observation time, moved back by `origin_lag × (time since the
-previous observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
+previous observation)` when the card declares a lag, and by `observation_latency_ms`.
 
 Rows meant for before the origin are never handed over: their time had passed
 before the model was asked.
@@ -150,7 +150,7 @@ before the model was asked.
 The same steps apply to every chunk that is not a restart, whether or not the
 model takes a prior:
 
-1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`, rounded
+1. *Expected takeover* = `send time + delay estimate + takeover_margin_ms`, rounded
    up to the executor's next command. An executor with a control rate commands
    on a fixed grid (the multiples of its control period) and starts a new plan
    on a grid point; the node reads the period from `control_period_ns` in the
@@ -160,7 +160,7 @@ model takes a prior:
 2. *Skip*: the rows executed less than `action_skip_ms` after the observation
    the model was given are not handed over (compared to the microsecond, so
    100 ms is exactly three rows at 30 Hz with `action.offset` 0). It is counted
-   from the origin, so `origin_lag` and `rtc_delay_bias_ms` do not change which
+   from the origin, so `origin_lag` and `observation_latency_ms` do not change which
    rows these are; it is execution time, so with `time_scale` 2 the same 100 ms
    covers half as many rows.
 3. `frozen` = the number of rows that are skipped or lie before the expected

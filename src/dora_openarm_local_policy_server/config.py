@@ -35,12 +35,14 @@ class Config(BaseModel):
     # aligned: every row is executed at its own time. immediate: played from arrival.
     takeover_mode: Literal["aligned", "immediate"] = "aligned"
     # Expected takeover = request sent + delay estimate + this margin.
-    rtc_margin_ms: float = 10.0
+    takeover_margin_ms: float = 10.0
     # Models with a prior only: a chunk the executor would take over later than this
     # after the expected takeover is rejected. None: only the end of the running plan
     # limits the takeover.
     rtc_max_lateness_ms: float | None = Field(0.0, ge=0)
-    rtc_delay_bias_ms: float = 0.0
+    # How much older than its timestamp the observation is taken to be: row 0 is
+    # placed this long before the observation time. For delays nothing measures.
+    observation_latency_ms: float = 0.0
 
     @model_validator(mode="after")
     def _stop_and_go_window(self):

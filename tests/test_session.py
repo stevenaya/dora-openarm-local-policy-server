@@ -107,7 +107,7 @@ def test_skip_counts_execution_time_from_the_models_own_origin(ring):
     for settings, rows in (
         ({"takeover_mode": "immediate"}, 3),
         ({}, 3),
-        ({"rtc_delay_bias_ms": 30}, 3),
+        ({"observation_latency_ms": 30}, 3),
         ({"time_scale": 2.0}, 2),  # rows at 0, 67, 133 ms
         ({"time_scale": 2.0, "takeover_mode": "immediate"}, 2),
     ):
@@ -126,7 +126,7 @@ def test_skip_counts_execution_time_from_the_models_own_origin(ring):
 
 def test_skip_keeps_at_least_that_much_frozen(ring):
     """A skip beyond the expected takeover freezes up to it and hands over from there."""
-    settings = {"rtc_margin_ms": 10, "rtc_max_lateness_ms": 40}
+    settings = {"takeover_margin_ms": 10, "rtc_max_lateness_ms": 40}
     rig = Rig(ring, FakeModel(prior=True), action_skip_ms=200, **settings)
     first, _ = rig.step(T0)
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
@@ -154,7 +154,7 @@ def test_skip_keeps_at_least_that_much_frozen(ring):
 
 def test_expected_takeover_with_prior(ring):
     """Expect the takeover, freeze the rows before it and tell the executor the deadline."""
-    rig = Rig(ring, FakeModel(prior=True), rtc_margin_ms=10, rtc_max_lateness_ms=40)
+    rig = Rig(ring, FakeModel(prior=True), takeover_margin_ms=10, rtc_max_lateness_ms=40)
     first, _ = rig.step(T0)
     assert rig.session.mode == "aligned" and rig.session.gated
     # The executor received the first chunk 60 ms after it was requested and adopted it.
@@ -293,9 +293,9 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
     assert action["metadata"]["takeover_deadline_ns"] == context.expected_ns
 
 
-def test_delay_bias_moves_row_zero_back(ring):
-    """Move row 0 earlier by the configured bias."""
-    rig = Rig(ring, rtc_delay_bias_ms=30)
+def test_observation_latency_moves_row_zero_back(ring):
+    """Move row 0 earlier by the configured observation latency."""
+    rig = Rig(ring, observation_latency_ms=30)
     rig.step(T0)
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 80 * MS)
@@ -305,7 +305,7 @@ def test_delay_bias_moves_row_zero_back(ring):
 
 def test_card_offset_moves_every_row(ring):
     """Row 0 lies ``offset`` intervals after the observation: prior, frozen and handoff follow."""
-    rig = Rig(ring, FakeModel(prior=True, offset=1.0), rtc_margin_ms=10)
+    rig = Rig(ring, FakeModel(prior=True, offset=1.0), takeover_margin_ms=10)
     first, _ = rig.step(T0)
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     rig.now = T0 + 200 * MS
@@ -337,7 +337,7 @@ def test_card_offset_moves_every_row(ring):
 def test_card_row_times_need_not_be_even(ring):
     """A card may list every row's offset from the observation instead of a rate."""
     offsets = [10 * MS, 30 * MS, 70 * MS, 150 * MS]
-    rig = Rig(ring, FakeModel(prior=True, card_dt_ns=offsets), rtc_margin_ms=10)
+    rig = Rig(ring, FakeModel(prior=True, card_dt_ns=offsets), takeover_margin_ms=10)
     first, _ = rig.step(T0)
     rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     rig.now = T0 + 100 * MS

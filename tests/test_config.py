@@ -19,9 +19,9 @@ def test_defaults_and_values():
     assert settings.inference_mode == "async" and settings.action_window_size is None
     assert settings.start_timeout_sec == 600 and settings.time_scale == 1.0
     assert (
-        settings.rtc_margin_ms,
+        settings.takeover_margin_ms,
         settings.rtc_max_lateness_ms,
-        settings.rtc_delay_bias_ms,
+        settings.observation_latency_ms,
     ) == (10, 0, 0)
     assert (
         settings.takeover_mode == "immediate" and settings.loop_timing_log_every == 20

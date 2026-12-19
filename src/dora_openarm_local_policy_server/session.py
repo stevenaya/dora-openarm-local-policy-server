@@ -221,7 +221,7 @@ class Session:
             restart_reason = "no delay estimate yet"
         restart = restart_reason is not None
         # ``origin`` is the instant the rows' offsets count from: the observation time,
-        # unless the card's lag or the bias setting moves it.
+        # unless the card's lag or observation_latency_ms moves it.
         origin, expected, start_ns, frozen, prior, based_on, times, plan_end = (
             observation_ns,
             None,
@@ -237,7 +237,7 @@ class Session:
                 origin -= round(
                     self.card.origin_lag * (observation_ns - self.last_observation_ns)
                 )
-            origin -= round(self.config.rtc_delay_bias_ms * 1e6)
+            origin -= round(self.config.observation_latency_ms * 1e6)
             if self.offsets_ns is not None:
                 times = [origin + offset for offset in self.offsets_ns]
             if self.skip_ms:
@@ -251,7 +251,7 @@ class Session:
                 # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
                 # The executor starts the plan on its next command after the arrival.
                 expected = timing.next_command_ns(
-                    sent_ns + round(estimate + self.config.rtc_margin_ms * 1e6),
+                    sent_ns + round(estimate + self.config.takeover_margin_ms * 1e6),
                     self.period_ns,
                 )
             if self.follows_plan and not self.timeline.empty:
