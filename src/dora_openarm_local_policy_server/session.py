@@ -78,6 +78,7 @@ class RequestContext:
     observation_ns: int
     origin_ns: int
     expected_ns: int | None
+    plan_end_ns: int | None
     frozen: int
     prior: list | None
     based_on_chunk_id: str | None
@@ -100,6 +101,20 @@ class Session:
         # Wait for the executor's receipt of the previous chunk before the next request.
         self.gated = self.stop_and_go or card.wants_prior
         self.mode = "immediate" if self.stop_and_go else config.takeover_mode
+        # Chunks are timed against the running plan and may be given a prior.
+        self.follows_plan = self.mode == "aligned"
+        if card.wants_prior and not self.stop_and_go and not self.follows_plan:
+            raise ValueError(
+                "A model with a prior needs takeover_mode aligned: the prior is cut "
+                "for the times at which the rows are executed"
+            )
+        if "rtc_max_lateness_ms" in config.model_fields_set and not (
+            card.wants_prior and self.follows_plan
+        ):
+            raise ValueError(
+                "rtc_max_lateness_ms only applies to a model with a prior in "
+                "asynchronous aligned inference; remove it"
+            )
         declared = timing.declared_offsets_ns(
             hz=card.action_hz, offset=card.offset, horizon=card.horizon, dt_ns=card.dt_ns
         )
@@ -118,6 +133,10 @@ class Session:
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
         self.timeline = timing.Timeline()
+        # The executor's control period, and when its plan was played to the end
+        # (None while a plan is running): both as its receipts report them.
+        self.period_ns = self.rest_ns = None
+        self.waiting = False
         self._awaiting_receipt = {}
 
     def _validate_window(self, skip_ms, size):
@@ -130,12 +149,16 @@ class Session:
         """Fold executor receipts into the trajectory and the delay estimate."""
         for receipt in receipts:
             chunk_id, status = receipt.get("chunk_id"), receipt.get("status")
+            self.period_ns = receipt.get("control_period_ns")
             if status == "adopted":
                 self.timeline.adopt(
                     chunk_id or "",
                     receipt["plan_timestamps_ns"],
                     receipt["plan_positions"],
                 )
+                self.rest_ns = None
+            elif status == "completed" and (chunk_id or "") == self.timeline.chunk_id:
+                self.rest_ns = int(receipt["timestamp_ns"])
             if not chunk_id or status not in {"adopted", "rejected"}:
                 continue
             received = receipt.get("received_timestamp_ns")
@@ -143,13 +166,25 @@ class Session:
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
 
+    def _wait(self, why):
+        """Ask nothing of the model for this observation; say so once."""
+        if not self.waiting:
+            LOGGER.info("No request until the running plan has ended: %s", why)
+        self.waiting = True
+
     def prepare(self, generation, metadata, prompt, store, fields):
-        """Decide reset, takeover and prior for one observation; no model or image work."""
+        """Decide reset, takeover and prior for one observation; no model or image work.
+
+        Returns None when no chunk computed from this observation could take
+        over the running plan in time. The node then waits: once the executor
+        reports the plan completed, the first later observation starts afresh.
+        """
         if generation != self.generation:
             self.generation = generation
             self.reset_pending = self.first = True
             self.last_end = self.last_observation_ns = None
             self.timeline.clear()
+            self.rest_ns = None
             self._awaiting_receipt.clear()
         raw_skip = metadata.get("action_skip_ms")
         skip_ms = self.skip_ms if raw_skip is None else float(raw_skip)
@@ -180,14 +215,26 @@ class Session:
 
         sent_ns = self.clock()
         estimate = self.delay.value_ns
-        # A restart shows the model no prior and plays the chunk from its first row on arrival.
-        restart = self.first or self.stop_and_go
-        restart_reason = (
-            "first chunk" if self.first else ("stop-and-go" if restart else None)
-        )
+        # A restart shows the model no prior and plays the chunk from its first row on
+        # arrival. It is for an arm at rest, or for a chunk that cannot be timed yet.
+        restart_reason = None
+        if self.first:
+            restart_reason = "first chunk"
+        elif self.stop_and_go:
+            restart_reason = "stop-and-go"
+        elif self.follows_plan and self.rest_ns is not None:
+            if observation_ns <= self.rest_ns:
+                self._wait("the observation is from before the arm came to rest")
+                return None
+            restart_reason = "plan ended"
+        elif self.card.wants_prior and self.timeline.empty:
+            restart_reason = "no plan adopted yet"
+        elif self.card.wants_prior and estimate is None:
+            restart_reason = "no delay estimate yet"
+        restart = restart_reason is not None
         # ``origin`` is the instant the rows' offsets count from: the observation time,
         # unless the card's lag or the bias setting moves it.
-        origin, expected, start_ns, frozen, prior, based_on, times = (
+        origin, expected, start_ns, frozen, prior, based_on, times, plan_end = (
             observation_ns,
             None,
             None,
@@ -195,8 +242,8 @@ class Session:
             None,
             None,
             None,
+            None,
         )
-        arrival = sent_ns + round(estimate or 0)
         if not restart:
             if self.card.origin_lag and self.last_observation_ns is not None:
                 origin -= round(
@@ -212,45 +259,32 @@ class Session:
                 # execution time, so a slower playback cuts fewer of them.
                 # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
                 start_ns = origin + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
-            if self.mode == "aligned" and estimate is not None:
+            if self.follows_plan and estimate is not None:
                 # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
                 # The executor starts the plan on its next command after the arrival.
-                expected = arrival = self.timeline.next_command_ns(
-                    sent_ns + round(estimate + self.config.rtc_margin_ms * 1e6)
+                expected = timing.next_command_ns(
+                    sent_ns + round(estimate + self.config.rtc_margin_ms * 1e6),
+                    self.period_ns,
                 )
+            if self.follows_plan and not self.timeline.empty:
+                # A chunk taken over after the plan has ended would start from a pose
+                # the arm left behind. The executor rejects it; do not compute it.
+                plan_end = self.timeline.end_ns
+                if expected is not None and expected >= plan_end:
+                    self._wait("it ends before a new chunk can arrive")
+                    return None
             # The chunk starts to be executed at the later of the two; the rows before
             # that are what the model is told to keep.
             earliest = max((value for value in (expected, start_ns) if value is not None), default=None)
             if times is not None and earliest is not None:
                 frozen = timing.rows_before(times, earliest)
-        if not restart and self.card.wants_prior:
-            if self.mode == "aligned" and estimate is None:
-                restart, restart_reason = True, "no delay estimate yet"
-            elif self.timeline.empty or self.timeline.end_ns < arrival:
-                restart, restart_reason = (
-                    True,
-                    "old trajectory ends before the new chunk arrives",
-                )
-            elif frozen >= len(times):
-                restart, restart_reason = True, "frozen rows cover the horizon"
-            else:
-                sampled = self.timeline.sample(times)
+            if self.card.wants_prior:
+                sampled = None if frozen >= len(times) else self.timeline.sample(times)
                 if sampled is None:
-                    restart, restart_reason = (
-                        True,
-                        "row 0 lies after the known trajectory",
-                    )
-                else:
-                    prior, based_on = sampled.tolist(), self.timeline.chunk_id
-        if restart:
-            origin, expected, start_ns, frozen, prior, based_on = (
-                observation_ns,
-                None,
-                None,
-                0,
-                None,
-                None,
-            )
+                    self._wait("no row of a new chunk would be left to change")
+                    return None
+                prior, based_on = sampled.tolist(), self.timeline.chunk_id
+        self.waiting = False
 
         timestamps = metadata.get("history_timestamps")
         if not isinstance(timestamps, (list, tuple)):
@@ -299,6 +333,7 @@ class Session:
             observation_ns=observation_ns,
             origin_ns=origin,
             expected_ns=expected,
+            plan_end_ns=plan_end,
             frozen=frozen,
             prior=prior,
             based_on_chunk_id=based_on,
@@ -346,19 +381,21 @@ class Session:
             selected = full[chosen.start : chosen.start + len(row_times)]
             window_start = chosen.start
             metadata.update(chunk_id=context.request_id, row_timestamps_ns=row_times)
+            deadline = context.plan_end_ns
             lateness = self.config.rtc_max_lateness_ms
-            if context.expected_ns is not None and lateness is not None:
-                # The executor adopts no earlier than the first row's time.
-                metadata["takeover_deadline_ns"] = max(
-                    context.expected_ns, row_times[0]
-                ) + round(lateness * 1e6)
+            if context.prior is not None and lateness is not None:
+                # The executor takes over no earlier than the first row's time.
+                deadline = min(
+                    deadline,
+                    max(context.expected_ns, row_times[0]) + round(lateness * 1e6),
+                )
+            if deadline is not None:
+                metadata["takeover_deadline_ns"] = deadline
             if context.based_on_chunk_id is not None:
                 metadata["based_on_chunk_id"] = context.based_on_chunk_id
         else:
             # Nothing reaches the executor: fall back to the node's own receive time.
             self.delay.update(received_ns - context.sent_ns)
-        if self.stop_and_go:
-            metadata["inference_mode"] = "stop-and-go"
 
         model_log = debug.get("log")
         record = {

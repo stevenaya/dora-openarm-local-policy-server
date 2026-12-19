@@ -58,20 +58,6 @@ class Timeline:
         """Time of the last planned row."""
         return int(self.times[-1])
 
-    def next_command_ns(self, time_ns):
-        """First time at or after ``time_ns`` at which the executor sends a command.
-
-        An upsampling executor commands on a fixed grid, the multiples of its
-        control period, and starts a new plan on a grid point. A plan that does
-        not lie on such a grid leaves ``time_ns`` as it is.
-        """
-        if self.times.size < 2:
-            return time_ns
-        period = int(self.times[-1] - self.times[-2])
-        if period <= 0 or int(self.times[-1]) % period:
-            return time_ns
-        return -(-time_ns // period) * period
-
     def adopt(self, chunk_id, timestamps_ns, positions):
         """Append a newly adopted plan; rows of older plans at or after its start are dropped."""
         times = np.asarray(timestamps_ns, dtype=np.int64)
@@ -104,6 +90,18 @@ class Timeline:
             ],
             axis=-1,
         ).astype(np.float32)
+
+
+def next_command_ns(time_ns, period_ns):
+    """First time at or after ``time_ns`` at which the executor sends a command.
+
+    With a control rate the executor commands on the multiples of its control
+    period and starts a new plan on one of them. ``period_ns`` is what its
+    receipts report; None when it has no control rate.
+    """
+    if not period_ns:
+        return time_ns
+    return -(-time_ns // period_ns) * period_ns
 
 
 def interval_from_hz(hz):
@@ -166,9 +164,10 @@ def handoff(
 ):
     """Select the rows to hand over and give each its time.
 
-    Rows meant for before ``start_ns`` are left out. ``window_size`` bounds the
-    rows that follow the one in force at the expected takeover (``expected_ns``),
-    or the first row handed over when no takeover is expected.
+    Rows meant for before the origin, or before ``start_ns`` when that is given,
+    are left out. ``window_size`` bounds the rows that follow the one in force
+    at the expected takeover (``expected_ns``), or the first row handed over
+    when no takeover is expected.
 
     - ``aligned``: absolute times; the executor takes over on arrival, or at the
       first row's time when that is still ahead, and skips what is already past.
@@ -176,7 +175,8 @@ def handoff(
     """
     rows = len(offsets_ns)
     absolute = [origin_ns + offset for offset in offsets_ns]
-    start = 0 if start_ns is None else min(rows_before(absolute, start_ns), rows - 1)
+    floor_ns = origin_ns if start_ns is None else max(origin_ns, start_ns)
+    start = min(rows_before(absolute, floor_ns), rows - 1)
     first = start
     if mode == "aligned" and expected_ns is not None:
         first = max(start, int(np.searchsorted(absolute, expected_ns, side="right")) - 1)

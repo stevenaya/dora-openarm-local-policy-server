@@ -56,6 +56,7 @@ def receipt_for(
         "status": "adopted",
         "timestamp_ns": start_ns,
         "received_timestamp_ns": start_ns if received_ns is None else received_ns,
+        "control_period_ns": step_ns,
         "plan_timestamps_ns": [
             start_ns + index * step_ns for index in range(len(positions))
         ],

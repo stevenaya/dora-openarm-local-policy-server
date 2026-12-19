@@ -437,6 +437,13 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
         context = session.prepare(
             prepared.generation, prepared.metadata, prepared.prompt, prepared.store, prepared.fields
         )
+        if context is None:
+            # Nothing is asked of the model for this observation; wait for the next one.
+            with cond:
+                shared["retained_resources"].pop(prepared.store["sequence"], None)
+                if shared["in_flight_resource"] == prepared.resource:
+                    shared["in_flight_resource"] = None
+            continue
         request_json = _serialize_request(prepared, context)
         send_start_ns = time.perf_counter_ns()
         request_period_ms = (
@@ -472,7 +479,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             if not dropped_stale:
                 actions = session.complete(context, result, received_ns)
                 if actions["positions"]:
-                    wait_for_execution(shared, context.request_id)
+                    wait_for_execution(shared, context.request_id, context.restart)
                 if _send_actions(node, actions):
                     session.sent(actions)
                 _send_record(node, actions)

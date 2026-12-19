@@ -33,7 +33,7 @@ variables and no command-line options.
 | `time_scale` | 1.0 | execution interval = model interval × this |
 | `takeover_mode` | `aligned` | `aligned`: every row at its own time; `immediate`: played from arrival |
 | `rtc_margin_ms` | 10 | added to the delay estimate for the expected takeover |
-| `rtc_max_lateness_ms` | null | a chunk taking over later than this after the expected takeover is rejected; null = never |
+| `rtc_max_lateness_ms` | 0 | models with a prior only: a chunk taking over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
 | `rtc_delay_bias_ms` | 0 | moves row 0 earlier than the observation time |
 | `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
 | `action_window_size` | null | rows to execute; null = the rest of the chunk |
@@ -144,15 +144,19 @@ are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or `dt_ns[i]`). The
 origin is the observation time, moved back by `origin_lag × (time since the
 previous observation)` when the card declares a lag, and by `rtc_delay_bias_ms`.
 
+Rows meant for before the origin are never handed over: their time had passed
+before the model was asked.
+
 The same steps apply to every chunk that is not a restart, whether or not the
 model takes a prior:
 
 1. *Expected takeover* = `send time + delay estimate + rtc_margin_ms`, rounded
-   up to the executor's next command. An upsampling executor commands on a
-   fixed grid (the multiples of its control period) and starts a new plan on a
-   grid point; the node reads that grid from the plan in the receipts. The
-   margin therefore only has to cover how much the delay varies. It is a
-   prediction of when the executor will start the chunk, not an appointment.
+   up to the executor's next command. An executor with a control rate commands
+   on a fixed grid (the multiples of its control period) and starts a new plan
+   on a grid point; the node reads the period from `control_period_ns` in the
+   receipts. The margin therefore only has to cover how much the delay varies.
+   It is a prediction of when the executor will start the chunk, not an
+   appointment.
 2. *Skip*: the rows executed less than `action_skip_ms` after the observation
    the model was given are not handed over (compared to the microsecond, so
    100 ms is exactly three rows at 30 Hz with `action.offset` 0). It is counted
@@ -166,9 +170,21 @@ model takes a prior:
 4. The chunk goes to the executor from the first row not skipped, every row with its
    own time. The executor takes over when the chunk arrives, or at the first
    handed-over row's time when that is still ahead, and skips rows already past.
-5. With `rtc_max_lateness_ms`, the executor is also given
-   `takeover_deadline_ns` = `max(expected takeover, first handed-over row) +
-   rtc_max_lateness_ms` and rejects a chunk it would adopt later than that.
+5. The executor is also given `takeover_deadline_ns` and rejects a chunk it
+   would take over later than that. The deadline is the end of the running
+   plan: a chunk taken over after it would start from a pose the arm has left
+   behind. For a model with a prior it is in addition no later than
+   `max(expected takeover, first handed-over row) + rtc_max_lateness_ms`,
+   because the rows after the frozen ones are not tied to the old plan.
+   `rtc_max_lateness_ms: null` removes this second limit.
+
+**When a chunk cannot be in time.** If the expected takeover is not before the
+end of the running plan, or (with a prior) every row would be frozen, the node
+sends no request for that observation. It waits until the executor reports the
+plan `completed`; the first observation newer than that receipt then gets a
+restart chunk, computed with the arm at rest. A chunk the executor rejects is
+handled the same way once the plan has ended. With an inference delay longer
+than what is left of each plan the node therefore runs like stop-and-go.
 
 Arriving early changes nothing for a model that keeps its frozen rows: up to the
 expected takeover the new chunk is the trajectory already being executed.
@@ -179,19 +195,31 @@ are past on arrival do not shorten what is left to execute.
 
 With `takeover_mode: immediate` (always in stop-and-go) the skipped rows are
 dropped and the rest is played from the first row on arrival; `frozen` is the
-number of skipped rows and there is no deadline.
+number of skipped rows, there is no deadline and the node never waits for the
+plan to end. A model with a prior cannot be run this way asynchronously: the
+node stops at startup.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then
 `0.9 × old + 0.1 × new`; after a change of `params` the next sample replaces it.
 
-A chunk is a *restart* — no prior, played from its first row on arrival, executor
-told to drop its trajectory — when it is the first of an episode, in
-stop-and-go, when the model asks for a prior and there is no delay estimate yet,
-when the executor's trajectory ends before the new chunk would arrive, when the
-frozen rows would
-cover the whole horizon, or when row 0 lies outside the known trajectory. The
+A chunk is a *restart* — no prior, played from its first row on arrival, marked
+`reset: true` for the executor — when it is the first of an episode, in
+stop-and-go, when the running plan has ended (above), or when the model asks
+for a prior and no plan has been adopted or there is no delay estimate yet. The
 first-chunk restart is used up only by actions that were actually published.
+The next request always waits for the executor's receipt of a restart chunk.
+
+What the executor is sent, by setting:
+
+| `inference_mode` | `takeover_mode` | Model takes a prior | Chunk |
+| --- | --- | --- | --- |
+| `async` | `aligned` | no | absolute row times, deadline |
+| `async` | `aligned` | yes | absolute row times, deadline, `based_on_chunk_id` |
+| `async` | `immediate` | no | row times from 0 |
+| `stop-and-go` | any | any | row times from 0, `reset: true` |
+
+A restart chunk is of the last kind whatever the settings.
 
 ## Executor contract
 
@@ -201,23 +229,24 @@ first-chunk restart is used up only by actions that were actually published.
 | --- | --- |
 | `chunk_id` | the request id |
 | `row_timestamps_ns` | one time per row; starting at 0 = play from arrival |
-| `takeover_deadline_ns` | reject when adopted later; only with `rtc_max_lateness_ms` and a delay estimate |
-| `reset` | drop the current trajectory first |
+| `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
+| `reset` | `true`: the chunk was not computed from the running plan (a restart) |
 | `based_on_chunk_id` | the plan the prior was sampled from |
-| `inference_mode` | `stop-and-go` only |
 | `episode_attempt_id` | the observation's, when it has one |
 
 Nothing else of the observation metadata is passed on.
 
 `receipt` input: the executor publishes one receipt per chunk event (`chunk_id`,
-`status`, `timestamp_ns`, `received_timestamp_ns`, and for an adoption the plan
-in `plan_timestamps_ns` and `plan_positions`). The node stitches the adopted
-plans into one trajectory for the prior and takes its delay samples from the
-`adopted` and `rejected` receipts. A receipt whose `episode_attempt_id` is not
+`status`, `timestamp_ns`, `received_timestamp_ns`, `control_period_ns` when the
+executor has a control rate, and for an adoption the plan in
+`plan_timestamps_ns` and `plan_positions`). The node stitches the adopted
+plans into one trajectory for the prior, takes its delay samples from the
+`adopted` and `rejected` receipts, and learns from `completed` that the plan
+has been played to its end. A receipt whose `episode_attempt_id` is not
 the node's current one is ignored.
 
-When the model takes a prior or in stop-and-go, the next request waits for the
-previous chunk's receipt. Asynchronous inference continues on `adopted` or
+When the model takes a prior or in stop-and-go, and after every restart chunk,
+the next request waits for the previous chunk's receipt. Asynchronous inference continues on `adopted` or
 `rejected`; stop-and-go continues only on `completed` (or `rejected`) and then
 requires an observation newer than that receipt's `timestamp_ns`. No timeout switches modes.
 
@@ -261,7 +290,7 @@ apply is null.
 | `restart_reason` | string | why the chunk was a restart; null when it was not |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
 | `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |
-| `takeover_deadline_ns` | int64 | what the executor was given; null when nothing is rejected for lateness |
+| `takeover_deadline_ns` | int64 | what the executor was given; null for a restart, in `immediate` mode or before any plan was adopted |
 | `delay_estimate_ns` | float64 | the estimate used for this request |
 | `based_on_chunk_id` | string | plan the prior was sampled from |
 | `actions` | list of list of float64 | the model's full reply |

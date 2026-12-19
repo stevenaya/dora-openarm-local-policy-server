@@ -36,9 +36,10 @@ class Config(BaseModel):
     takeover_mode: Literal["aligned", "immediate"] = "aligned"
     # Expected takeover = request sent + delay estimate + this margin.
     rtc_margin_ms: float = 10.0
-    # A chunk the executor would adopt later than this after the expected takeover is
-    # rejected; None: never.
-    rtc_max_lateness_ms: float | None = Field(None, ge=0)
+    # Models with a prior only: a chunk the executor would take over later than this
+    # after the expected takeover is rejected. None: only the end of the running plan
+    # limits the takeover.
+    rtc_max_lateness_ms: float | None = Field(0.0, ge=0)
     rtc_delay_bias_ms: float = 0.0
 
     @model_validator(mode="after")

@@ -17,9 +17,13 @@ def fresh_observation(state, metadata):
     return after is None or int(metadata["timestamp"]) > after
 
 
-def wait_for_execution(state, chunk_id):
-    """Arm the feedback gate before publishing a nonempty action chunk."""
-    if state.get("gated"):
+def wait_for_execution(state, chunk_id, restart=False):
+    """Arm the feedback gate before publishing a nonempty action chunk.
+
+    A restart chunk is always waited for: until the executor has answered it
+    there is no plan to time the next chunk against.
+    """
+    if state.get("gated") or restart:
         state["waiting_chunk"] = chunk_id
 
 

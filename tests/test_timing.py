@@ -48,15 +48,14 @@ def test_timeline_reads_only_covered_times_and_stitches_plans():
     assert rows[-1, 0] == pytest.approx(200.0)
 
 
-def test_timeline_rounds_up_to_the_executor_command_grid():
-    timeline = timing.Timeline()
-    assert timeline.next_command_ns(1_001) == 1_001  # no plan yet
-    timeline.adopt("a", [4_000, 8_000, 12_000], [[0.0], [1.0], [2.0]])
-    assert [timeline.next_command_ns(t) for t in (20_000, 20_001, 23_999)] == [20_000, 24_000, 24_000]
-    # Rows at their own times, not on a grid of their spacing: nothing to round to.
-    timeline.clear()
-    timeline.adopt("b", [1_000, 34_000, 67_000], [[0.0], [1.0], [2.0]])
-    assert timeline.next_command_ns(70_500) == 70_500
+def test_expected_takeover_is_rounded_up_to_the_executor_command_grid():
+    """Round up to the control period the executor reports; without one, not at all."""
+    assert [timing.next_command_ns(t, 4_000) for t in (20_000, 20_001, 23_999)] == [
+        20_000,
+        24_000,
+        24_000,
+    ]
+    assert timing.next_command_ns(70_500, None) == 70_500
 
 
 def test_timeline_rejects_mismatched_plan():
@@ -111,6 +110,11 @@ def test_handoff_modes():
         "immediate", offsets, origin_ns=1000, start_ns=1030, expected_ns=1035
     )
     assert now.start == 3 and now.row_timestamps_ns == [0, 10]
+    # Rows meant for before the origin are never handed over; the next one starts the chunk.
+    early = [-15, -5, 5, 15]
+    assert timing.handoff("aligned", early, origin_ns=1000).row_timestamps_ns == [1005, 1015]
+    played = timing.handoff("immediate", early, origin_ns=1000)
+    assert played.start == 2 and played.row_timestamps_ns == [0, 10]
     # A boundary past the chunk still hands over its last row.
     late = timing.handoff("aligned", offsets, origin_ns=1000, start_ns=5000)
     assert late.start == 4 and late.row_timestamps_ns == [1040]

@@ -5,6 +5,7 @@ import pyarrow as pa
 from conftest import make_metadata
 from dora_openarm_local_policy_server import protocol
 from dora_openarm_local_policy_server.config import Config
+from dora_openarm_local_policy_server.execution import wait_for_execution
 from dora_openarm_local_policy_server.fake_model import FakeModel
 from dora_openarm_local_policy_server.main import (
     _new_prepare_state,
@@ -85,3 +86,12 @@ def test_restart_is_consumed_only_by_published_actions():
     current.sent(current.complete(third, reply(third, 3), T0 + 5))
     fourth = current.prepare(1, make_metadata(T0 + 6), "task", {}, [])
     assert not fourth.restart
+
+
+def test_the_next_request_always_waits_for_a_restart_chunk():
+    """Without a prior only a restart chunk arms the gate: no plan exists before its receipt."""
+    state = {"gated": False, "waiting_chunk": None}
+    wait_for_execution(state, "aligned")
+    assert state["waiting_chunk"] is None
+    wait_for_execution(state, "restart", restart=True)
+    assert state["waiting_chunk"] == "restart"

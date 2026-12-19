@@ -22,7 +22,7 @@ def test_defaults_and_values():
         settings.rtc_margin_ms,
         settings.rtc_max_lateness_ms,
         settings.rtc_delay_bias_ms,
-    ) == (10, None, 0)
+    ) == (10, 0, 0)
     assert (
         settings.takeover_mode == "immediate" and settings.loop_timing_log_every == 20
     )

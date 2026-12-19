@@ -47,6 +47,10 @@ class Rig:
             self.session.sent(action)
         return context, action
 
+    def prepare(self, observation_ns):
+        """Only decide what to ask for this observation; None when nothing is asked."""
+        return self.session.prepare(1, make_metadata(observation_ns), "task", {}, [])
+
     def adopt(self, chunk_id, start_ns, value, rows=300, received_ns=None):
         """Report that the executor adopted ``chunk_id`` at ``start_ns`` on a 250 Hz grid."""
         self.session.observe_receipts(
@@ -184,24 +188,43 @@ def test_expected_takeover_with_prior(ring):
     assert action["positions"][2][0] == pytest.approx(prior["actions"][2][0])
 
 
-def test_prior_restarts_when_old_trajectory_runs_out_or_is_all_frozen(ring):
-    """Restart without a prior when the old trajectory cannot cover the hand-over."""
-    rig = Rig(ring, FakeModel(prior=True, horizon=4))
+@pytest.mark.parametrize("prior", [True, False])
+def test_a_chunk_that_cannot_be_in_time_waits_for_the_plan_to_end(ring, prior):
+    """Ask nothing while the plan runs out; start afresh from an observation at rest."""
+    rig = Rig(ring, FakeModel(prior=prior, horizon=4))
     first, _ = rig.step(T0)
     rig.adopt(
         first.request_id, T0 + 10 * MS, 1.0, rows=10, received_ns=T0 + 10 * MS
     )  # ends at +46 ms
+    # 10 ms of delay and 10 ms of margin: a chunk asked for now takes over at +40 ms.
+    rig.now = T0 + 20 * MS
+    assert not rig.prepare(T0 + 15 * MS).restart
+    # Asked for at +30 ms it would come when the plan has ended: nothing is asked.
+    rig.now = T0 + 30 * MS
+    assert rig.prepare(T0 + 25 * MS) is None
     rig.now = T0 + 300 * MS
+    assert rig.prepare(T0 + 290 * MS) is None
+    # The executor reports the plan completed. An observation from before that still
+    # shows the arm moving; the first one after it starts a chunk from rest.
+    rig.session.observe_receipts(
+        [
+            {
+                "chunk_id": first.request_id,
+                "status": "completed",
+                "timestamp_ns": T0 + 46 * MS,
+                "received_timestamp_ns": T0 + 10 * MS,
+            }
+        ]
+    )
+    assert rig.prepare(T0 + 46 * MS) is None
     context, action = rig.step(T0 + 290 * MS)
-    assert (
-        context.restart
-        and "ends before" in context.restart_reason
-        and "prior" not in context.wire
-    )
-    assert (
-        action["metadata"]["reset"] is True
-        and action["metadata"]["row_timestamps_ns"][0] == 0
-    )
+    assert context.restart_reason == "plan ended" and "prior" not in context.wire
+    assert not context.wire["reset"]  # the model is not told to forget anything
+    metadata = action["metadata"]
+    assert metadata["reset"] is True and metadata["row_timestamps_ns"][0] == 0
+    assert "takeover_deadline_ns" not in metadata
+    if not prior:
+        return
     # A long plan, but a delay so large that every row would be frozen.
     rig.adopt(
         context.request_id,
@@ -214,10 +237,39 @@ def test_prior_restarts_when_old_trajectory_runs_out_or_is_all_frozen(ring):
     assert rig.session.delay.value_ns == pytest.approx(
         49 * MS
     )  # 0.9 * 10 ms + 0.1 * 400 ms
-    context, _ = rig.step(
-        T0 + 700 * MS
-    )  # 159 ms from row 0 to takeover: 5 rows of a 4-row chunk
-    assert context.restart and "horizon" in context.restart_reason
+    # 160 ms from row 0 to the takeover: every row of a 4-row chunk would be frozen.
+    assert rig.prepare(T0 + 700 * MS) is None
+
+
+def test_takeover_deadline_is_never_after_the_end_of_the_plan(ring):
+    """A model with a prior adds its own tolerance; the end of the plan limits every chunk."""
+    plan_end = T0 + 60 * MS + 299 * 4 * MS
+
+    def deadline(prior, **settings):
+        rig = Rig(ring, FakeModel(prior=prior), **settings)
+        first, _ = rig.step(T0)
+        rig.adopt(first.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+        rig.now = T0 + 200 * MS
+        context, action = rig.step(T0 + 180 * MS)
+        return context, action["metadata"]["takeover_deadline_ns"]
+
+    context, at = deadline(True)  # no tolerance by default
+    assert at == context.expected_ns == T0 + 272 * MS
+    assert deadline(True, rtc_max_lateness_ms=40)[1] == T0 + 312 * MS
+    assert deadline(True, rtc_max_lateness_ms=5000)[1] == plan_end
+    assert deadline(True, rtc_max_lateness_ms=None)[1] == plan_end
+    # Without a prior no row is tied to the old plan: any takeover before its end is in time.
+    assert deadline(False)[1] == plan_end
+
+
+def test_settings_that_do_not_fit_the_model_stop_startup(ring):
+    """A prior needs aligned rows; the lateness tolerance needs a prior."""
+    with pytest.raises(ValueError, match="needs takeover_mode aligned"):
+        Rig(ring, FakeModel(prior=True), takeover_mode="immediate")
+    with pytest.raises(ValueError, match="rtc_max_lateness_ms only applies"):
+        Rig(ring, rtc_max_lateness_ms=40)
+    with pytest.raises(ValueError, match="rtc_max_lateness_ms only applies"):
+        Rig(ring, FakeModel(prior=True), inference_mode="stop-and-go", rtc_max_lateness_ms=40)
 
 
 def test_time_scale_stretches_rows_and_prior_grid(ring):
@@ -238,9 +290,7 @@ def test_time_scale_stretches_rows_and_prior_grid(ring):
         - action["metadata"]["row_timestamps_ns"][0]
         == 2 * STEP
     )
-    assert (
-        "takeover_deadline_ns" not in action["metadata"]
-    )  # no tolerance set: never rejected
+    assert action["metadata"]["takeover_deadline_ns"] == context.expected_ns
 
 
 def test_delay_bias_moves_row_zero_back(ring):
@@ -276,9 +326,11 @@ def test_card_offset_moves_every_row(ring):
     early.step(T0)
     early.now = T0 + 100 * MS
     _, action = early.step(T0 + 90 * MS)
+    # Rows meant for before the observation are not handed over.
+    assert action["record"]["window_start"] == 2
     assert action["metadata"]["row_timestamps_ns"][:2] == [
-        T0 + 90 * MS + round(-1.5 * STEP),
-        T0 + 90 * MS + round(-0.5 * STEP),
+        T0 + 90 * MS + round(0.5 * STEP),
+        T0 + 90 * MS + round(1.5 * STEP),
     ]
 
 
@@ -316,11 +368,8 @@ def test_reply_dt_and_missing_timing(ring):
         declared.session.complete(context, reply, T0)
     reply["dt_ns"] = [-5 * MS, 20 * MS, 60 * MS]
     action = declared.session.complete(context, reply, T0)
-    assert action["metadata"]["row_timestamps_ns"] == [
-        T0 + 85 * MS,
-        T0 + 110 * MS,
-        T0 + 150 * MS,
-    ]
+    # The row 5 ms before the observation is left out.
+    assert action["metadata"]["row_timestamps_ns"] == [T0 + 110 * MS, T0 + 150 * MS]
     context = rig.session.prepare(1, make_metadata(T0 + 1), "task", {}, [])
     with pytest.raises(ValueError, match="No action timing"):
         rig.session.complete(
@@ -335,10 +384,7 @@ def test_stop_and_go_is_always_immediate(ring):
     rig.adopt(first.request_id, T0 + 10 * MS, 1.0, received_ns=T0 + 10 * MS)
     rig.now = T0 + 100 * MS
     context, action = rig.step(T0 + 90 * MS)
-    assert (
-        "prior" not in context.wire
-        and action["metadata"]["inference_mode"] == "stop-and-go"
-    )
+    assert "prior" not in context.wire and action["metadata"]["reset"] is True
     assert action["metadata"]["row_timestamps_ns"][0] == 0 and rig.session.gated
 
 
