@@ -50,7 +50,7 @@ RECORD_TYPE = pa.struct(
         ("expected_takeover_timestamp_ns", pa.int64()),
         ("takeover_deadline_ns", pa.int64()),
         ("delay_estimate_ns", pa.float64()),
-        ("based_on_chunk_id", pa.string()),
+        ("prior_chunk_id", pa.string()),
         # What came back and what was handed to the executor.
         ("actions", _ROWS),
         ("action_timestamps_ns", _TIMES),
@@ -86,7 +86,7 @@ class RequestContext:
     plan_end_ns: int | None
     frozen: int
     prior: list | None
-    based_on_chunk_id: str | None
+    prior_chunk_id: str | None
     params: dict
     sent_ns: int
     delay_estimate_ns: float | None
@@ -374,7 +374,7 @@ class Session:
             plan_end_ns=plan_end,
             frozen=frozen,
             prior=prior,
-            based_on_chunk_id=based_on,
+            prior_chunk_id=based_on,
             params=params,
             sent_ns=sent_ns,
             delay_estimate_ns=estimate,
@@ -429,8 +429,8 @@ class Session:
                 )
             if deadline is not None:
                 metadata["takeover_deadline_ns"] = deadline
-            if context.based_on_chunk_id is not None:
-                metadata["based_on_chunk_id"] = context.based_on_chunk_id
+            if context.prior_chunk_id is not None:
+                metadata["prior_chunk_id"] = context.prior_chunk_id
         else:
             # Nothing reaches the executor: fall back to the node's own receive time.
             self.delay.update(received_ns - context.sent_ns)
@@ -457,7 +457,7 @@ class Session:
             "expected_takeover_timestamp_ns": context.expected_ns,
             "takeover_deadline_ns": metadata.get("takeover_deadline_ns"),
             "delay_estimate_ns": context.delay_estimate_ns,
-            "based_on_chunk_id": context.based_on_chunk_id,
+            "prior_chunk_id": context.prior_chunk_id,
             "actions": full,
             "action_timestamps_ns": action_times,
             "window_start": window_start,

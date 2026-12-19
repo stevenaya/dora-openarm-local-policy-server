@@ -226,7 +226,7 @@ What the executor is sent, by setting:
 | `inference_mode` | `takeover_mode` | Model takes a prior | Chunk |
 | --- | --- | --- | --- |
 | `async` | `aligned` | no | absolute row times, deadline |
-| `async` | `aligned` | yes | absolute row times, deadline, `based_on_chunk_id` |
+| `async` | `aligned` | yes | absolute row times, deadline, `prior_chunk_id` |
 | `async` | `immediate` | no | row times from 0 |
 | `stop-and-go` | any | any | row times from 0, `reset: true` |
 
@@ -243,7 +243,7 @@ A restart chunk is of the last kind whatever the settings.
 | `chunk_id` | the request id |
 | `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
 | `reset` | `true`: the chunk was not computed from the running plan (a restart) |
-| `based_on_chunk_id` | the plan the prior was sampled from |
+| `prior_chunk_id` | the plan the prior was sampled from |
 | `episode_attempt_id` | the observation's, when it has one |
 
 Nothing else of the observation metadata is passed on.
@@ -311,7 +311,7 @@ apply is null.
 | `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |
 | `takeover_deadline_ns` | int64 | what the executor was given; null for a restart, in `immediate` mode or before any plan was adopted |
 | `delay_estimate_ns` | float64 | the estimate used for this request |
-| `based_on_chunk_id` | string | plan the prior was sampled from |
+| `prior_chunk_id` | string | plan the prior was sampled from |
 | `actions` | list of list of float64 | the model's full reply |
 | `action_timestamps_ns` | list of int64 | when each row of `actions` is meant to be executed; always absolute |
 | `window_start` | int64 | first row handed to the executor |

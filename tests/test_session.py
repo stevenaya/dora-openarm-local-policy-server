@@ -85,7 +85,7 @@ def test_first_chunk_restarts_and_plays_on_arrival(ring):
     assert metadata["reset"] is True and metadata["chunk_id"] == context.request_id
     assert action["timestamps_ns"][:3] == [0, STEP, 2 * STEP]
     assert (
-        "takeover_deadline_ns" not in metadata and "based_on_chunk_id" not in metadata
+        "takeover_deadline_ns" not in metadata and "prior_chunk_id" not in metadata
     )
     assert action["record"]["received_timestamp_ns"] == T0 + 50 * MS
     assert len(action["positions"]) == 48
@@ -184,7 +184,7 @@ def test_expected_takeover_with_prior(ring):
     metadata = action["metadata"]
     assert metadata["takeover_deadline_ns"] == takeover + 40 * MS
     assert (
-        metadata["based_on_chunk_id"] == first.request_id and metadata["reset"] is False
+        metadata["prior_chunk_id"] == first.request_id and metadata["reset"] is False
     )
     # The whole chunk is handed over; the executor takes over on arrival and skips the past.
     assert action["timestamps_ns"][0] == observation_ns
@@ -458,7 +458,7 @@ def test_record_of_every_reply(ring):
     }
     assert set(two["metadata"]) - set(one["metadata"]) == {
         "takeover_deadline_ns",
-        "based_on_chunk_id",
+        "prior_chunk_id",
     }
     for action in (one, two, three):
         assert action["record_metadata"] == {"episode_attempt_id": "attempt"}
@@ -479,7 +479,7 @@ def test_record_of_every_reply(ring):
 
     assert two["takeover_mode"] == "aligned" and two["frozen"] == 3
     assert two["restart_reason"] is None and two["reset_reason"] is None
-    assert two["prior"] == second.prior and two["based_on_chunk_id"] == first.request_id
+    assert two["prior"] == second.prior and two["prior_chunk_id"] == first.request_id
     assert two["expected_takeover_timestamp_ns"] == second.expected_ns
     assert two["takeover_deadline_ns"] == second.expected_ns + 50 * MS
     assert two["delay_estimate_ns"] == 60 * MS
