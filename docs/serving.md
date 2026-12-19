@@ -126,8 +126,9 @@ A reader keeps the latest unsent observation while one inference is in flight.
 The node waits for `infer_hz` before selecting that observation, not afterwards,
 so slow models do not cause catch-up bursts.
 
-Start, observation-ID rollback and running-task attempt changes advance a local
-generation. Stop/Intervene disable output. Replies from older generations are
+Start and a change of the running task's attempt id advance a local generation.
+An observation id that goes back within an episode is only warned about; every
+request's record keeps the id. Stop/Intervene disable output. Replies from older generations are
 discarded before any row is selected. Publication and the generation check share
 one lock. An in-flight model call is not cancelled.
 
@@ -279,6 +280,7 @@ apply is null.
 | `received_timestamp_ns` | int64 | when the node had the reply |
 | `prompt` | string | task text sent to the model |
 | `observation_timestamp_ns` | int64 | when the observer assembled the observation |
+| `observation_id` | int64 | the observer's count of the newest row in the observation; it rises from Start to Stop |
 | `history_dt_ns` | list of int64 | `obs.history.dt_ns` as sent |
 | `state_history_dt_ns` | list of int64 | `obs.state_history.dt_ns` as sent, if any |
 | `source_timestamps` | string | the observer's JSON text: source time of every camera frame and arm sample of each history row |

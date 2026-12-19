@@ -31,6 +31,8 @@ RECORD_TYPE = pa.struct(
         # What the model was shown.
         ("prompt", pa.string()),
         ("observation_timestamp_ns", pa.int64()),
+        # The observer's own count; filled in by the node loop.
+        ("observation_id", pa.int64()),
         ("history_dt_ns", _TIMES),
         ("state_history_dt_ns", _TIMES),
         ("source_timestamps", pa.string()),

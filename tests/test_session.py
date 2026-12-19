@@ -439,7 +439,7 @@ def test_record_of_every_reply(ring):
         assert action["record_metadata"] == {"episode_attempt_id": "attempt"}
     # The record always fits the fixed table type, whatever is missing.
     table = pa.array([one["record"], two["record"], three["record"]], type=RECORD_TYPE)
-    assert len(table.type) == 25
+    assert len(table.type) == 26
     one, two, three = table.to_pylist()
 
     assert one["chunk_id"] == first.request_id and one["observation_timestamp_ns"] == T0

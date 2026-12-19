@@ -37,6 +37,8 @@ from dora_openarm_local_policy_server.execution import (
 )
 
 
+LOGGER = logging.getLogger(__name__)
+
 START_COMMANDS = {"start"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
 
@@ -54,6 +56,7 @@ class _PreparedRequest:
     json_request_ms: float
     reset: bool
     generation: int
+    observation_id: int
     should_log_timing: bool
     transport: str = SHM_RING_TRANSPORT
     resource: tuple | None = None
@@ -83,15 +86,23 @@ def _start_episode(state):
     return state["generation"]
 
 
-def _update_observation_generation(observation, state):
+def _note_observation_id(observation, state):
+    """Remember the newest observation id; warn when it goes back within an episode.
+
+    The observer counts up from Start to Stop, so a smaller id means it was
+    restarted or its messages were reordered. The episode goes on; the id is
+    recorded with the request.
+    """
     observation_id = max(observation.field("id").to_pylist())
     previous_id = state["previous_observation_id"]
-    if state["generation"] == 0 or (
-        previous_id is not None and observation_id < previous_id
-    ):
-        _start_episode(state)
+    if previous_id is not None and observation_id < previous_id:
+        LOGGER.warning(
+            "Observation id went back from %d to %d within one episode",
+            previous_id,
+            observation_id,
+        )
     state["previous_observation_id"] = observation_id
-    return state["generation"]
+    return observation_id
 
 
 def _prepare_request(
@@ -99,6 +110,7 @@ def _prepare_request(
     state,
     shm_writer,
     generation,
+    observation_id,
     protected_resources=(),
 ):
     event_ns = time.perf_counter_ns()
@@ -127,6 +139,7 @@ def _prepare_request(
         json_request_ms=0.0,
         reset=False,
         generation=generation,
+        observation_id=observation_id,
         should_log_timing=(
             state["timing_every"] > 0
             and state["timing_index"] % state["timing_every"] == 0
@@ -329,7 +342,8 @@ def _main_dora(sock, *, config, shm_writer):
                         _start_episode(state)
                     if attempt is not None:
                         shared["attempt_id"] = attempt
-                    generation = _update_observation_generation(event["value"], state)
+                    generation = state["generation"]
+                    observation_id = _note_observation_id(event["value"], state)
                     if shared["generation"] != generation:
                         shared["latest"] = None
                         reset_execution(shared)
@@ -348,6 +362,7 @@ def _main_dora(sock, *, config, shm_writer):
                     state,
                     shm_writer,
                     generation,
+                    observation_id,
                     protected,
                 )
                 with cond:
@@ -478,6 +493,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             actions = {"positions": [], "timing": (result.get("debug") or {}).get("timing", {})}
             if not dropped_stale:
                 actions = session.complete(context, result, received_ns)
+                actions["record"]["observation_id"] = prepared.observation_id
                 if actions["positions"]:
                     wait_for_execution(shared, context.request_id, context.restart)
                 if _send_actions(node, actions):

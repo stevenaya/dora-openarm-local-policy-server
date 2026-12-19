@@ -1,4 +1,4 @@
-"""Start, observation rollback and reset delivery."""
+"""Start, observation ids and reset delivery."""
 
 import pyarrow as pa
 
@@ -10,7 +10,7 @@ from dora_openarm_local_policy_server.fake_model import FakeModel
 from dora_openarm_local_policy_server.main import (
     _new_prepare_state,
     _start_episode,
-    _update_observation_generation,
+    _note_observation_id,
 )
 from dora_openarm_local_policy_server.session import Session
 
@@ -22,25 +22,15 @@ def observation(*ids):
     return pa.StructArray.from_arrays([pa.array(ids, type=pa.int64())], names=["id"])
 
 
-def test_start_advances_generation_once_before_first_observation():
-    """A command start and its first observation belong to one generation."""
+def test_an_observation_id_going_back_is_warned_about_but_starts_no_episode(caplog):
+    """Only Start and a new attempt id start an episode; the id is kept for the record."""
     state = _new_prepare_state()
-
     assert _start_episode(state) == 1
-    assert _update_observation_generation(observation(0, 0), state) == 1
-
-    assert _start_episode(state) == 2
-    assert _update_observation_generation(observation(0, 0), state) == 2
-
-
-def test_latest_observation_id_decrease_is_reset_fallback():
-    """A decreasing latest observation ID starts a fallback generation."""
-    state = _new_prepare_state()
-    _start_episode(state)
-
-    assert _update_observation_generation(observation(0, 10), state) == 1
-    assert _update_observation_generation(observation(0, 11), state) == 1
-    assert _update_observation_generation(observation(0, 0), state) == 2
+    assert _note_observation_id(observation(0, 10), state) == 10
+    assert _note_observation_id(observation(0, 11), state) == 11
+    assert not caplog.records
+    assert _note_observation_id(observation(0, 3), state) == 3
+    assert state["generation"] == 1 and "went back from 11 to 3" in caplog.text
 
 
 def session():
