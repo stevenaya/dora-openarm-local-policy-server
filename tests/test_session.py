@@ -218,7 +218,11 @@ def test_a_chunk_that_cannot_be_in_time_waits_for_the_plan_to_end(ring, prior):
     )
     assert rig.prepare(T0 + 46 * MS) is None
     context, action = rig.step(T0 + 290 * MS)
-    assert context.restart_reason == "plan ended" and "prior" not in context.wire
+    # The record says why the node had stopped asking.
+    assert context.restart_reason == (
+        "plan ended (waited: a new chunk could not arrive before its end)"
+    )
+    assert "prior" not in context.wire
     assert not context.wire["reset"]  # the model is not told to forget anything
     metadata = action["metadata"]
     assert metadata["reset"] is True and metadata["row_timestamps_ns"][0] == 0

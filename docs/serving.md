@@ -289,7 +289,7 @@ apply is null.
 | `prior` | list of list of float64 | `prior.actions` as sent; null without a prior |
 | `frozen` | int64 | `prior.frozen` |
 | `reset_reason` | string | why `reset` was sent (`request`, `idle`); null when it was not |
-| `restart_reason` | string | why the chunk was a restart; null when it was not |
+| `restart_reason` | string | why the chunk was a restart; null when it was not. After a wait it names the cause: `plan ended (waited: a new chunk could not arrive before its end)` or `plan ended (waited: every row of a new chunk would be frozen)`; plain `plan ended` when the plan ran out without the node having held a request back (for example after a rejected chunk) |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
 | `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |
 | `takeover_deadline_ns` | int64 | what the executor was given; null for a restart, in `immediate` mode or before any plan was adopted |

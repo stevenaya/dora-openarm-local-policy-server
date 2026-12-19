@@ -139,6 +139,8 @@ class Session:
         # (None while a plan is running): both as its receipts report them.
         self.period_ns = self.rest_ns = None
         self.waiting = False
+        # Why no chunk could be in time, kept for the restart that follows the wait.
+        self.waited_for = None
         self._awaiting_receipt = {}
 
     def observe_receipts(self, receipts):
@@ -162,11 +164,13 @@ class Session:
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
 
-    def _wait(self, why):
+    def _wait(self, why, cause=True):
         """Ask nothing of the model for this observation; say so once."""
         if not self.waiting:
             LOGGER.info("No request until the running plan has ended: %s", why)
         self.waiting = True
+        if cause and self.waited_for is None:
+            self.waited_for = why
 
     def prepare(self, generation, metadata, prompt, store, fields):
         """Decide reset, takeover and prior for one observation; no model or image work.
@@ -180,7 +184,7 @@ class Session:
             self.reset_pending = self.first = True
             self.last_end = self.last_observation_ns = None
             self.timeline.clear()
-            self.rest_ns = None
+            self.rest_ns = self.waited_for = None
             self._awaiting_receipt.clear()
         prompt = prompt or self.prompt
 
@@ -214,9 +218,13 @@ class Session:
             restart_reason = "stop-and-go"
         elif self.follows_plan and self.rest_ns is not None:
             if observation_ns <= self.rest_ns:
-                self._wait("the observation is from before the arm came to rest")
+                self._wait(
+                    "the observation is from before the arm came to rest", cause=False
+                )
                 return None
             restart_reason = "plan ended"
+            if self.waited_for is not None:
+                restart_reason += f" (waited: {self.waited_for})"
         elif self.card.wants_prior and self.timeline.empty:
             restart_reason = "no plan adopted yet"
         elif self.card.wants_prior and estimate is None:
@@ -261,7 +269,7 @@ class Session:
                 # the arm left behind. The executor rejects it; do not compute it.
                 plan_end = self.timeline.end_ns
                 if expected is not None and expected >= plan_end:
-                    self._wait("it ends before a new chunk can arrive")
+                    self._wait("a new chunk could not arrive before its end")
                     return None
             # The chunk starts to be executed at the later of the two; the rows before
             # that are what the model is told to keep.
@@ -271,10 +279,10 @@ class Session:
             if self.card.wants_prior:
                 sampled = None if frozen >= len(times) else self.timeline.sample(times)
                 if sampled is None:
-                    self._wait("no row of a new chunk would be left to change")
+                    self._wait("every row of a new chunk would be frozen")
                     return None
                 prior, based_on = sampled.tolist(), self.timeline.chunk_id
-        self.waiting = False
+        self.waiting, self.waited_for = False, None
 
         timestamps = metadata.get("history_timestamps")
         if not isinstance(timestamps, (list, tuple)):
