@@ -157,11 +157,7 @@ class Session:
             chunk_id, status = receipt.get("chunk_id"), receipt.get("status")
             self.period_ns = receipt.get("control_period_ns")
             if status == "adopted":
-                self.timeline.adopt(
-                    chunk_id or "",
-                    receipt["plan_timestamps_ns"],
-                    receipt["plan_positions"],
-                )
+                self.timeline.adopt(chunk_id or "", *receipt["plan"])
                 self.rest_ns = None
             elif (
                 status == "completed"

@@ -8,7 +8,7 @@ import threading
 import pyarrow as pa
 import pytest
 
-from conftest import make_metadata, make_observation, receipt_for
+from conftest import make_metadata, make_observation, receipt_for, receipt_message
 from dora_openarm_local_policy_server import main as bridge
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel, serve_connection
@@ -225,7 +225,7 @@ class PlayingNode(Node):
                         "id": kind,
                         "value": make_observation()
                         if kind == "observation"
-                        else pa.array([value]),
+                        else receipt_message(value),
                         "metadata": make_metadata(value)
                         if kind == "observation"
                         else {"episode_attempt_id": "attempt"},

@@ -49,7 +49,7 @@ def receipt_for(
     step_ns=4_000_000,
     received_ns=None,
 ):
-    """Build the executor's ``adopted`` receipt of ``chunk_id``."""
+    """Build the executor's ``adopted`` receipt of ``chunk_id``, as the node reads it."""
     positions = np.asarray(positions, dtype=np.float32)
     return {
         "chunk_id": chunk_id,
@@ -57,9 +57,24 @@ def receipt_for(
         "timestamp_ns": start_ns,
         "received_timestamp_ns": start_ns if received_ns is None else received_ns,
         "control_period_ns": step_ns,
-        "plan_timestamps_ns": [
-            start_ns + index * step_ns for index in range(len(positions))
-        ],
-        "plan_positions": positions.tolist(),
-        "blend_policy_points": 0,
+        "plan": (
+            start_ns + step_ns * np.arange(len(positions), dtype=np.int64),
+            positions,
+        ),
     }
+
+
+def receipt_message(receipt):
+    """Build the Arrow message the executor sends for ``receipt``."""
+    fields = {name: pa.array([item]) for name, item in receipt.items() if name != "plan"}
+    if "plan" in receipt:
+        times, actions = receipt["plan"]
+        rows = pa.StructArray.from_arrays(
+            [
+                pa.array(times, type=pa.int64()),
+                pa.array(np.asarray(actions).tolist(), type=pa.list_(pa.float32())),
+            ],
+            names=["timestamp_ns", "action"],
+        )
+        fields["plan"] = pa.ListArray.from_arrays(pa.array([0, len(rows)], type=pa.int32()), rows)
+    return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))

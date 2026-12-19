@@ -9,6 +9,25 @@ def reset_execution(state):
     state.update(waiting_chunk=None, receipts=[])
 
 
+def read_receipt(value):
+    """Turn one receipt message into a dict; None for an empty message.
+
+    The plan of an adoption is handed on as ``(times, actions)`` arrays, read
+    from the message's columns rather than row by row.
+    """
+    if not len(value):
+        return None
+    columns = {field.name: value.field(field.name) for field in value.type}
+    plan = columns.pop("plan", None)
+    receipt = {name: column[0].as_py() for name, column in columns.items()}
+    if plan is not None:
+        rows = plan.flatten()
+        times = rows.field("timestamp_ns").to_numpy(zero_copy_only=False)
+        actions = rows.field("action").flatten().to_numpy(zero_copy_only=False)
+        receipt["plan"] = (times, actions.reshape(len(times), -1))
+    return receipt
+
+
 def accept_receipt(state, event):
     """Queue an executor receipt for the request thread; release the gate on an answer.
 
@@ -19,8 +38,7 @@ def accept_receipt(state, event):
     attempt = event["metadata"].get("episode_attempt_id")
     if not state["active"] or attempt != state["attempt_id"]:
         return
-    value = event["value"]
-    receipt = value[0].as_py() if len(value) else None
+    receipt = read_receipt(event["value"])
     if not receipt:
         return
     state["receipts"].append(receipt)

@@ -250,8 +250,8 @@ Nothing else of the observation metadata is passed on.
 
 `receipt` input: the executor publishes one receipt per chunk event (`chunk_id`,
 `status`, `timestamp_ns`, `received_timestamp_ns`, `control_period_ns` when the
-executor has a control rate, and for an adoption the plan in
-`plan_timestamps_ns` and `plan_positions`). The node stitches the adopted
+executor has a control rate, and for an adoption the `plan`: its rows of
+`{timestamp_ns, action}`, like the rows the node sends). The node stitches the adopted
 plans into one trajectory for the prior, takes its delay samples from the
 `adopted` and `rejected` receipts, and learns from `completed` that the plan
 has been played to its end. A receipt whose `episode_attempt_id` is not
