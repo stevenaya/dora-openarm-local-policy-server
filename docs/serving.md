@@ -280,6 +280,11 @@ the recorder stores it as one row of `tables/policy_requests.parquet`. A reply
 discarded as stale (Start, Stop or a task change arrived meanwhile) leaves no
 record. The message metadata carries the observation's `episode_attempt_id`.
 
+One more kind of row has no reply behind it: when the node starts to wait for
+the running plan to end, the first observation it sends no request for is
+recorded with `no_request_reason` and no `chunk_id`. Count requests by the rows
+that have a `chunk_id`.
+
 The struct has a fixed Arrow type (`session.RECORD_TYPE`); a value that does not
 apply is null.
 
@@ -299,6 +304,7 @@ apply is null.
 | `prior` | list of list of float64 | `prior.actions` as sent; null without a prior |
 | `frozen` | int64 | `prior.frozen` |
 | `reset_reason` | string | why `reset` was sent (`request`, `idle`); null when it was not |
+| `no_request_reason` | string | set only on a row without `chunk_id`: the first observation of a wait, for which no request was sent. `observation_timestamp_ns`, `observation_id`, `sent_timestamp_ns` (when it was decided), `delay_estimate_ns`, `expected_takeover_timestamp_ns` and, when rows were counted, `frozen` hold what the decision was made from; the rest is null. Later observations of the same wait are not recorded |
 | `restart_reason` | string | why the chunk was a restart; null when it was not. After a wait it names the cause: `plan ended (waited: a new chunk could not arrive before its end)` or `plan ended (waited: every row of a new chunk would be frozen)`; plain `plan ended` when the plan ran out without the node having held a request back (for example after a rejected chunk) |
 | `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
 | `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |

@@ -23,6 +23,8 @@ _TIMES = pa.list_(pa.int64())
 # One row of the recorder's policy_requests table: what the model was shown,
 # what the node decided, and what came back. Fixed types, so a column never
 # changes type between requests. Free-form values are JSON text.
+# A row without a chunk_id is the start of a wait: the first observation for
+# which no request was sent, with the numbers behind that decision.
 RECORD_TYPE = pa.struct(
     [
         ("chunk_id", pa.string()),
@@ -43,6 +45,7 @@ RECORD_TYPE = pa.struct(
         ("reset_reason", pa.string()),
         # What the node decided.
         ("restart_reason", pa.string()),
+        ("no_request_reason", pa.string()),
         ("takeover_mode", pa.string()),
         ("expected_takeover_timestamp_ns", pa.int64()),
         ("takeover_deadline_ns", pa.int64()),
@@ -144,6 +147,8 @@ class Session:
         self.rest_ns = 0
         # Why no chunk could be in time, kept for the restart that follows the wait.
         self.waited_for = None
+        # The record of the decision that started the wait, until the node loop takes it.
+        self._unasked = None
         self._awaiting_receipt = {}
 
     def observe_receipts(self, receipts):
@@ -171,11 +176,28 @@ class Session:
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
 
-    def _wait(self, why):
-        """No chunk can take over the running plan in time: ask nothing until it has ended."""
-        if self.waited_for is None:
-            LOGGER.info("No request until the running plan has ended: %s", why)
-            self.waited_for = why
+    def _wait(self, why, metadata, **decided):
+        """No chunk can take over the running plan in time: ask nothing until it has ended.
+
+        The first observation of a wait is recorded with what was decided for it.
+        """
+        if self.waited_for is not None:
+            return
+        LOGGER.info("No request until the running plan has ended: %s", why)
+        self.waited_for = why
+        self._unasked = {
+            "record": {
+                "no_request_reason": why,
+                "observation_timestamp_ns": int(metadata["timestamp"]),
+                **decided,
+            },
+            "record_metadata": _record_metadata(metadata),
+        }
+
+    def take_unasked(self):
+        """Hand over, once, the record of an observation that started a wait."""
+        unasked, self._unasked = self._unasked, None
+        return unasked
 
     def prepare(self, generation, metadata, prompt, store, fields):
         """Decide reset, takeover and prior for one observation; no model or image work.
@@ -190,7 +212,7 @@ class Session:
             self.reset_pending = True
             self.last_end = self.last_observation_ns = None
             self.timeline.clear()
-            self.rest_ns, self.waited_for = 0, None
+            self.rest_ns, self.waited_for, self._unasked = 0, None, None
             self._awaiting_receipt.clear()
         prompt = prompt or self.prompt
 
@@ -274,7 +296,13 @@ class Session:
                 # the arm left behind. The executor rejects it; do not compute it.
                 plan_end = self.timeline.end_ns
                 if expected is not None and expected >= plan_end:
-                    self._wait("a new chunk could not arrive before its end")
+                    self._wait(
+                        "a new chunk could not arrive before its end",
+                        metadata,
+                        sent_timestamp_ns=sent_ns,
+                        delay_estimate_ns=estimate,
+                        expected_takeover_timestamp_ns=expected,
+                    )
                     return None
             # The chunk starts to be executed at the later of the two; the rows before
             # that are what the model is told to keep.
@@ -284,7 +312,14 @@ class Session:
             if self.card.wants_prior:
                 sampled = None if frozen >= len(times) else self.timeline.sample(times)
                 if sampled is None:
-                    self._wait("every row of a new chunk would be frozen")
+                    self._wait(
+                        "every row of a new chunk would be frozen",
+                        metadata,
+                        sent_timestamp_ns=sent_ns,
+                        delay_estimate_ns=estimate,
+                        expected_takeover_timestamp_ns=expected,
+                        frozen=frozen,
+                    )
                     return None
                 prior, based_on = sampled.tolist(), self.timeline.chunk_id
         self.waited_for = None
@@ -435,11 +470,7 @@ class Session:
             "metadata": metadata,
             "timing": dict(debug.get("timing") or {}),
             "record": record,
-            "record_metadata": {
-                key: context.metadata[key]
-                for key in ("episode_attempt_id",)
-                if context.metadata.get(key) is not None
-            },
+            "record_metadata": _record_metadata(context.metadata),
         }
         self.chunk_index += 1
         every = self.config.timing_log_every
@@ -479,6 +510,12 @@ class Session:
             self._awaiting_receipt[response["metadata"]["chunk_id"]] = response[
                 "sent_ns"
             ]
+
+def _record_metadata(metadata):
+    """Name the episode a record belongs to."""
+    attempt = metadata.get("episode_attempt_id")
+    return {} if attempt is None else {"episode_attempt_id": attempt}
+
 
 def _text(value):
     """JSON text for a free-form value; text from another node passes through as it is."""

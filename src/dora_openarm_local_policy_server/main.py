@@ -166,8 +166,9 @@ def _send_actions(node, actions):
     return True
 
 
-def _send_record(node, actions):
-    """Publish what this request used and returned, one row for the recorder."""
+def _send_record(node, actions, observation_id):
+    """Publish one row for the recorder: a request, or the start of a wait."""
+    actions["record"]["observation_id"] = observation_id
     node.send_output(
         "record",
         pa.array([actions["record"]], type=RECORD_TYPE),
@@ -445,6 +446,13 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
         if context is None:
             # Nothing is asked of the model for this observation; wait for the next one.
             with cond:
+                unasked = session.take_unasked()
+                if (
+                    unasked is not None
+                    and shared["active"]
+                    and shared["generation"] == prepared.generation
+                ):
+                    _send_record(node, unasked, prepared.observation_id)
                 shared["retained_resources"].pop(prepared.store["sequence"], None)
                 if shared["in_flight_resource"] == prepared.resource:
                     shared["in_flight_resource"] = None
@@ -483,13 +491,12 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             actions = {"positions": [], "timing": (result.get("debug") or {}).get("timing", {})}
             if not dropped_stale:
                 actions = session.complete(context, result, received_ns)
-                actions["record"]["observation_id"] = prepared.observation_id
                 if actions["positions"] and (session.gated or context.restart):
                     # No request while the executor has not answered this chunk.
                     shared["waiting_chunk"] = context.request_id
                 if _send_actions(node, actions):
                     session.sent(actions)
-                _send_record(node, actions)
+                _send_record(node, actions, prepared.observation_id)
         loop_done_ns = time.perf_counter_ns()
 
         with cond:

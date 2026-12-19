@@ -205,10 +205,19 @@ def test_a_chunk_that_cannot_be_in_time_waits_for_the_plan_to_end(ring, prior):
     rig.now = T0 + 20 * MS
     assert not rig.prepare(T0 + 15 * MS).restart
     # Asked for at +30 ms it would come when the plan has ended: nothing is asked.
+    assert rig.session.take_unasked() is None
     rig.now = T0 + 30 * MS
     assert rig.prepare(T0 + 25 * MS) is None
+    # The observation that starts the wait is recorded, once, with the numbers behind it.
+    unasked = rig.session.take_unasked()
+    (row,) = pa.array([unasked["record"]], type=RECORD_TYPE).to_pylist()
+    assert row["no_request_reason"] == "a new chunk could not arrive before its end"
+    assert row["chunk_id"] is None and row["observation_timestamp_ns"] == T0 + 25 * MS
+    assert row["sent_timestamp_ns"] == T0 + 30 * MS and row["delay_estimate_ns"] == 10 * MS
+    assert row["expected_takeover_timestamp_ns"] == T0 + 52 * MS  # past the end at +46 ms
+    assert unasked["record_metadata"] == {"episode_attempt_id": "attempt"}
     rig.now = T0 + 300 * MS
-    assert rig.prepare(T0 + 290 * MS) is None
+    assert rig.prepare(T0 + 290 * MS) is None and rig.session.take_unasked() is None
     # The executor reports the plan completed. An observation from before that still
     # shows the arm moving; the first one after it starts a chunk from rest.
     rig.session.observe_receipts(
@@ -456,7 +465,7 @@ def test_record_of_every_reply(ring):
         assert action["record_metadata"] == {"episode_attempt_id": "attempt"}
     # The record always fits the fixed table type, whatever is missing.
     table = pa.array([one["record"], two["record"], three["record"]], type=RECORD_TYPE)
-    assert len(table.type) == 26
+    assert len(table.type) == 27
     one, two, three = table.to_pylist()
 
     assert one["chunk_id"] == first.request_id and one["observation_timestamp_ns"] == T0
