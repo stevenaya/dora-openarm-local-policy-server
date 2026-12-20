@@ -141,7 +141,7 @@ class Takeover:
 
     origin_ns: int  # the instant the rows' offsets count from
     # When the chunk is expected to take over the running plan; None when
-    # nothing says so, and for a chunk that starts from rest.
+    # nothing says so, and for a restart chunk.
     expected_ns: int | None = None
     start_ns: int | None = None  # rows before this are left out (action_skip_ms)
     plan_end_ns: int | None = None  # the running plan's last row
@@ -230,7 +230,7 @@ class Session:
         self.observations = deque(maxlen=math.ceil(card.origin_lag))
         # The executor's control period, as its receipts report it.
         self.period_ns = None
-        # Since when the arm has been at rest: the time the executor reported its plan
+        # Since when execution has been finished: the time the executor reported its plan
         # completed, 0 before the episode's first plan. None while a plan is running.
         self.rest_ns = 0
         # Why nothing is asked while the plan runs; None when requests are being sent.
@@ -343,7 +343,7 @@ class Session:
         estimate = self.delay.value_ns
         restart = self.rest_ns is not None
         if restart:
-            # The arm is at rest. It gets a chunk played from its first row on
+            # No plan is running. The arm gets a chunk played from its first row on
             # arrival, from an observation taken after the plan had ended.
             if observation_ns - self.delay_ns <= self.rest_ns:
                 return None
@@ -518,7 +518,7 @@ class Session:
         if actions is None:
             discard = "the reply has no actions"
         elif context.restart:
-            # The arm starts from rest on this chunk: it has to come from what
+            # No plan was running when this chunk was asked for: it has to come from what
             # the model saw after the previous plan had ended.
             seen = context.observation_ns if policy_now is None else policy_now
             if seen - self.delay_ns <= context.rest_ns:

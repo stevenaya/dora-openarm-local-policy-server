@@ -46,7 +46,7 @@ reached over a Unix socket or HTTP; it only predicts.
   observation, at most `infer_hz` times a second. Older observations that were
   never asked about are dropped.
 - **Taking over.** The node keeps the plan the executor reports and decides for
-  every chunk whether it restarts from rest or takes over the running plan,
+  every chunk whether it starts afresh, because no plan is running, or takes over the running plan,
   when the takeover is expected, which rows are left out, and by when the
   executor must have taken it. A model that asks for it is shown the running
   plan as a prior. The node neither blends nor filters; that is the executor's.

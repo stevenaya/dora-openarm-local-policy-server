@@ -312,9 +312,9 @@ the model answers. `origin_lag` is described under [Takeover](#6-takeover).
  "meta": {"episode": 3, "attempt": "…"}}
 ```
 
-- `reset`: a new episode; the model forgets what it has seen. `restart`: the arm
-  is at rest and this chunk will be played from its first row; never sent with a
-  prior. A model that keeps something from request to request (the observations
+- `reset`: a new episode; the model forgets what it has seen. `restart`: no
+  plan is running and this chunk will be played from its first row; never sent
+  with a prior. A model that keeps something from request to request (the observations
   behind `origin_lag`, a cache of its last chunk) starts again from this one.
 - `obs.t_ns` is the observation time. `dt_ns` of `images` and `state` are the
   times of their rows relative to it, oldest first, ending at 0.
@@ -413,17 +413,18 @@ lies between two of them, linear in time; the count starts again at a restart).
 Rows meant for before the origin are never handed over: their time had passed
 before the model was asked.
 
-**The arm at rest.** The node keeps one fact about the executor: whether a plan
-is running or the arm is at rest, and since when. It is at rest before the
-episode's first plan and from the time a `completed` receipt reports the newest
-plan played to its end; an `adopted` receipt means a plan is running.
+**No plan running.** The node keeps one fact about the executor: whether a plan
+is running or execution has finished, and since when. Execution has finished
+before the episode's first plan and from the time a `completed` receipt reports
+the newest plan played to its end; an `adopted` receipt means a plan is running.
+`completed` says the last command is out, not that the arm has settled.
 
-- At rest, the next chunk is a *restart*: `restart: true` for the model, no
+- When execution has finished, the next chunk is a *restart*: `restart: true` for the model, no
   prior, played from its first row on arrival, marked `reset: true` for the
   executor. It is asked for from the first observation taken (after
-  `observation_delay_ms`) later than the arm came to rest; earlier ones are
+  `observation_delay_ms`) later than the plan finished; earlier ones are
   passed over. When the reply gives `policy_now_ns`, that time has to be after
-  the arm came to rest as well, otherwise the chunk is not executed and the next
+  the plan finished as well, otherwise the chunk is not executed and the next
   observation restarts again. This is the first chunk of an episode, the chunk
   after a plan that ran out, and every chunk in stop-and-go.
 - While a plan is running, stop-and-go asks nothing, and asynchronous inference
@@ -474,8 +475,7 @@ sends no request when
 - with a prior, every row would be frozen or the plan has ended before row 0:
   *every row of a new chunk would be frozen*.
 
-It then waits until the executor reports the plan `completed` and restarts from
-rest. A chunk the executor rejects is handled the same way once the plan has
+It then waits until the executor reports the plan `completed` and restarts. A chunk the executor rejects is handled the same way once the plan has
 ended. With an inference delay longer than what is left of each plan the node
 therefore runs like stop-and-go.
 
