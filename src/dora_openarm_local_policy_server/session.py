@@ -233,7 +233,7 @@ class Session:
         # completed, 0 before the episode's first plan. None while a plan is running.
         self.rest_ns = 0
         # Why nothing is asked while the plan runs; None when requests are being sent.
-        self.waited_for = None
+        self.wait_reason = None
         # The record of the decision that started the wait, until the node loop takes it.
         self._unasked = None
         self._awaiting_receipt = {}
@@ -266,10 +266,10 @@ class Session:
 
         The first observation of a wait is recorded with what was decided for it.
         """
-        if self.waited_for is not None:
+        if self.wait_reason is not None:
             return
         LOGGER.info("No request until the running plan has ended: %s", why)
-        self.waited_for = why
+        self.wait_reason = why
         self._unasked = {
             "record": {
                 "observation": observation,
@@ -323,7 +323,7 @@ class Session:
             self.reset_pending = True
             self.plan.clear()
             self.observations.clear()
-            self.rest_ns, self.waited_for, self._unasked = 0, None, None
+            self.rest_ns, self.wait_reason, self._unasked = 0, None, None
             self._awaiting_receipt.clear()
         self._check_parts(metadata)
         observation_ns = int(metadata["timestamp"])
@@ -374,7 +374,7 @@ class Session:
                 "frozen": takeover.frozen,
                 "actions": _action_rows(covered, wire_prior["actions"]),
             }
-        self.waited_for = None
+        self.wait_reason = None
 
         meta = {
             "episode": metadata.get("episode_number"),

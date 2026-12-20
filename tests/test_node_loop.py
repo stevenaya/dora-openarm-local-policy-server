@@ -76,7 +76,8 @@ def run(monkeypatch, tmp_path, handler, node=None, **settings):
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     writer = SharedMemoryRingWriter(str(tmp_path))
-    config = Config(socket=path, transport_log_every=0, start_timeout_sec=5, **settings)
+    settings = {"transport_log_every": 0, **settings}
+    config = Config(socket=path, start_timeout_sec=5, **settings)
     error = None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -288,6 +289,35 @@ def test_stop_and_go_asks_again_only_from_an_observation_at_rest(monkeypatch, tm
     assert second["observation"]["timestamp_ns"] == T0 + 60
 
 
+def test_the_transport_log_has_what_the_latency_analysis_reads(
+    monkeypatch, tmp_path, capsys
+):
+    """The line is parsed by name downstream; a renamed field would silently drop out."""
+    model = FakeModel(horizon=5)
+    _, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=Node(make_observation(T0)),
+        transport_log_every=1,
+    )
+    assert error is None
+    (line,) = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if "[local-policy timing]" in line
+    ]
+    fields = dict(item.split("=", 1) for item in line.split()[2:])
+    # The workspace's latency analysis reads these by name.
+    for key in ("socket_rtt", "loop", "queued", "prepare_input", "next_request_wait"):
+        assert fields[key].endswith("ms") and float(fields[key][:-2]) >= 0
+    assert (fields["actions"], fields["reset"], fields["dropped_stale"]) == (
+        "5",
+        "True",
+        "0",
+    )
+
+
 def observation_with_id(value):
     """Build an observation that only carries its id."""
     return pa.StructArray.from_arrays(
@@ -297,11 +327,10 @@ def observation_with_id(value):
 
 def test_an_observation_id_going_back_is_warned_about_but_starts_no_episode(caplog):
     """Only Start and a new attempt id start an episode; a smaller id is only reported."""
-    state = bridge._new_prepare_state()
-    assert bridge._start_episode(state) == 1
-    bridge._note_observation_id(observation_with_id(10), state)
-    bridge._note_observation_id(observation_with_id(11), state)
+    reading = bridge._Reader(timing_every=0)
+    bridge._note_observation_id(observation_with_id(10), reading)
+    bridge._note_observation_id(observation_with_id(11), reading)
     assert not caplog.records
-    bridge._note_observation_id(observation_with_id(3), state)
-    assert state["generation"] == 1 and "went back from 11 to 3" in caplog.text
-    assert state["previous_observation_id"] == 3
+    bridge._note_observation_id(observation_with_id(3), reading)
+    assert "went back from 11 to 3" in caplog.text
+    assert reading.previous_observation_id == 3

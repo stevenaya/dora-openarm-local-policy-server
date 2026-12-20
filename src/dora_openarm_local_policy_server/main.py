@@ -15,7 +15,7 @@
 """Node to communicate with a local policy server."""
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import dora
 import json
 import logging
@@ -52,6 +52,8 @@ OBSERVER_CONFIG_TYPE = pa.struct(
 
 @dataclass
 class _PreparedRequest:
+    """One observation, written to the ring and waiting to be asked about."""
+
     metadata: dict
     written: object  # the observation as the ring writer stored it
     received_ns: int  # wall clock when the observation reached this node
@@ -59,35 +61,54 @@ class _PreparedRequest:
     ready_ns: int
     event_period_ms: float | None
     prepare_input_ms: float
-    json_request_ms: float
-    reset: bool
     generation: int
     should_log_timing: bool
-    transport: str = SHM_RING_TRANSPORT
-    resource: tuple | None = None
-    payload_bytes: int = 0
+
+
+@dataclass
+class _Reader:
+    """What the reader thread keeps from one observation to the next."""
+
+    timing_every: int
+    # What the model reads of the state; set from its card before the first Start.
+    state_fields: tuple = ()
+    previous_observation_id: int | None = None
+    last_event_ns: int | None = None
+    timing_index: int = 0
+
+
+@dataclass
+class _Shared:
+    """What the reader thread and the request loop share; guarded by the condition."""
+
+    ready: bool = False  # the model has answered the handshake
+    active: bool = False  # between Start and Stop
+    generation: int = 0  # counts episodes
+    attempt_id: str | None = None
+    latest: _PreparedRequest | None = None  # the newest observation not yet asked about
+    error: BaseException | None = None
+    # Ring slots that must not be overwritten: the one being asked about, and
+    # those the model has not released yet, by sequence.
+    in_flight_resource: tuple | None = None
+    retained_resources: dict = field(default_factory=dict)
+    receipts: list = field(default_factory=list)
+    # The chunk the executor has not answered yet; no request is sent meanwhile.
+    unanswered_chunk: str | None = None
 
 
 def _format_ms(value):
     return "NA" if value is None else f"{value:.2f}ms"
 
 
-def _new_prepare_state():
-    return {
-        "previous_observation_id": None,
-        "last_event_ns": None,
-        "timing_index": 0,
-        "generation": 0,
-    }
+def _start_episode(shared, reader):
+    """Begin a new episode: nothing of the previous one is asked about or answered."""
+    shared.generation += 1
+    shared.latest = None
+    reset_execution(shared)
+    reader.previous_observation_id = None
 
 
-def _start_episode(state):
-    state["generation"] += 1
-    state["previous_observation_id"] = None
-    return state["generation"]
-
-
-def _note_observation_id(observation, state):
+def _note_observation_id(observation, reader):
     """Remember the newest observation id; warn when it goes back within an episode.
 
     The observer counts up from Start to Stop, so a smaller id means it was
@@ -95,98 +116,75 @@ def _note_observation_id(observation, state):
     recorded with the request.
     """
     observation_id = observation.field("id")[0].as_py()
-    previous_id = state["previous_observation_id"]
+    previous_id = reader.previous_observation_id
     if previous_id is not None and observation_id < previous_id:
         LOGGER.warning(
             "Observation id went back from %d to %d within one episode",
             previous_id,
             observation_id,
         )
-    state["previous_observation_id"] = observation_id
+    reader.previous_observation_id = observation_id
 
 
-def _prepare_request(
-    event,
-    state,
-    shm_writer,
-    generation,
-    protected_resources=(),
-):
+def _prepare_request(event, reader, shm_writer, generation, protected_resources=()):
     received_ns = time.time_ns()
     event_ns = time.perf_counter_ns()
     event_period_ms = (
         None
-        if state["last_event_ns"] is None
-        else (event_ns - state["last_event_ns"]) / 1e6
+        if reader.last_event_ns is None
+        else (event_ns - reader.last_event_ns) / 1e6
     )
-    state["last_event_ns"] = event_ns
-    state["timing_index"] += 1
+    reader.last_event_ns = event_ns
+    reader.timing_index += 1
 
-    prepare_start_ns = time.perf_counter_ns()
-    result = shm_writer.write(
-        event["value"], state["state_fields"], protected_resources
-    )
-    resource, payload_bytes = result.resource, result.bytes_written
+    written = shm_writer.write(event["value"], reader.state_fields, protected_resources)
     ready_ns = time.perf_counter_ns()
 
     return _PreparedRequest(
         metadata=dict(event["metadata"]),
-        written=result,
+        written=written,
         received_ns=received_ns,
         event_ns=event_ns,
         ready_ns=ready_ns,
         event_period_ms=event_period_ms,
-        prepare_input_ms=(ready_ns - prepare_start_ns) / 1e6,
-        json_request_ms=0.0,
-        reset=False,
+        prepare_input_ms=(ready_ns - event_ns) / 1e6,
         generation=generation,
         should_log_timing=(
-            state["timing_every"] > 0
-            and state["timing_index"] % state["timing_every"] == 0
+            reader.timing_every > 0 and reader.timing_index % reader.timing_every == 0
         ),
-        resource=resource,
-        payload_bytes=payload_bytes,
     )
 
 
-def _serialize_request(prepared, context):
-    start_ns = time.perf_counter_ns()
-    prepared.reset = context.reset
-    request_json = json.dumps(context.wire)
-    prepared.json_request_ms = (time.perf_counter_ns() - start_ns) / 1e6
-    return request_json
-
-
-def _send_actions(node, actions):
+def _send_actions(node, outcome):
     """Publish the chunk for the executor: one row per action, each with its time."""
-    if actions["actions"] is None:
+    if outcome["actions"] is None:
         return False
     node.send_output(
         "actions",
         pa.StructArray.from_arrays(
             [
-                pa.array(actions["timestamps_ns"], type=pa.int64()),
+                pa.array(outcome["timestamps_ns"], type=pa.int64()),
                 pa.StructArray.from_arrays(
                     [
                         pa.array(rows, type=pa.list_(pa.float32()))
-                        for rows in actions["actions"].values()
+                        for rows in outcome["actions"].values()
                     ],
-                    names=list(actions["actions"]),
+                    names=list(outcome["actions"]),
                 ),
             ],
             names=["timestamp_ns", "action"],
         ),
-        dict(actions["metadata"]),
+        dict(outcome["metadata"]),
     )
     return True
 
 
-def _send_record(node, actions, record_type):
+def _send_record(node, outcome, record_type):
     """Publish one row for the recorder: a request, or the start of a wait."""
     node.send_output(
         "record",
-        pa.array([actions["record"]], type=record_type),
-        dict(actions["record_metadata"]),
+        pa.array([outcome["record"]], type=record_type),
+        dict(outcome["record_metadata"]),
     )
 
 
@@ -210,25 +208,28 @@ def _send_observer_config(node, card):
 
 def _print_local_timing(
     *,
-    mode,
     prepared,
+    reset,
+    json_request_ms,
     t_send_start_ns,
     t_request_sent_ns,
     t_response_done_ns,
     t_response_parsed_ns,
     t_loop_done_ns,
-    actions,
-    request_period_ms=None,
-    next_request_wait_ms=None,
-    dropped_stale=False,
+    outcome,
+    request_period_ms,
+    next_request_wait_ms,
 ):
-    timing = actions.get("timing") or {}
-    metadata = actions.get("metadata") or {}
-    rows = actions.get("timestamps_ns") or ()
+    """Print where one observation's time went on the way to the model and back.
+
+    ``outcome`` is None when Start or Stop came before the reply: nothing of
+    it was used.
+    """
+    timing = (outcome or {}).get("timing") or {}
+    metadata = (outcome or {}).get("metadata") or {}
+    rows = (outcome or {}).get("timestamps_ns") or ()
     print(
         "[local-policy timing] "
-        f"mode={mode} "
-        f"transport={prepared.transport} "
         f"loop={(t_loop_done_ns - prepared.event_ns) / 1e6:.2f}ms "
         f"event_period={_format_ms(prepared.event_period_ms)} "
         f"request_period={_format_ms(request_period_ms)} "
@@ -236,17 +237,17 @@ def _print_local_timing(
         f"event_to_send={(t_send_start_ns - prepared.event_ns) / 1e6:.2f}ms "
         f"queued={(t_send_start_ns - prepared.ready_ns) / 1e6:.2f}ms "
         f"prepare_input={prepared.prepare_input_ms:.2f}ms "
-        f"payload={prepared.payload_bytes / (1024 * 1024):.2f}MiB "
-        f"json_request={prepared.json_request_ms:.2f}ms "
+        f"payload={prepared.written.bytes_written / (1024 * 1024):.2f}MiB "
+        f"json_request={json_request_ms:.2f}ms "
         f"write_flush={(t_request_sent_ns - t_send_start_ns) / 1e6:.2f}ms "
         f"response_wait={(t_response_done_ns - t_request_sent_ns) / 1e6:.2f}ms "
         f"socket_rtt={(t_response_done_ns - t_send_start_ns) / 1e6:.2f}ms "
         f"json_response={(t_response_parsed_ns - t_response_done_ns) / 1e6:.2f}ms "
         f"send_output={(t_loop_done_ns - t_response_parsed_ns) / 1e6:.2f}ms "
         f"actions={len(rows)} "
-        f"reset={prepared.reset} "
+        f"reset={reset} "
         f"deadline={'yes' if 'takeover_deadline_ns' in metadata else 'no'} "
-        f"dropped_stale={int(dropped_stale)} "
+        f"dropped_stale={int(outcome is None)} "
         f"policy_input_read={_format_ms(timing.get('input_read_ms'))} "
         f"policy_predict={_format_ms(timing.get('predict_ms'))} "
         f"policy_total={_format_ms(timing.get('total_ms'))}",
@@ -290,23 +291,11 @@ def _connect_ready(sock, path, timeout, stopped):
 
 
 def _main_dora(sock, *, config, shm_writer):
-    state = _new_prepare_state()
-    state["timing_every"] = config.transport_log_every
     node = dora.Node()
     cond = threading.Condition()
     stopped = threading.Event()
-    shared = {
-        "latest": None,
-        "error": None,
-        "in_flight_resource": None,
-        "retained_resources": {},
-        "active": False,
-        "ready": False,
-        "generation": 0,
-        "receipts": [],
-        "attempt_id": None,
-        "waiting_chunk": None,
-    }
+    shared = _Shared()
+    reading = _Reader(timing_every=config.transport_log_every)
 
     def reader_loop():
         try:
@@ -328,20 +317,15 @@ def _main_dora(sock, *, config, shm_writer):
                     command = event["value"][0].as_py()
                     with cond:
                         if command in START_COMMANDS:
-                            if not shared["ready"]:
+                            if not shared.ready:
                                 continue
-                            shared["generation"] = _start_episode(state)
-                            shared["active"] = True
-                            shared["latest"] = None
+                            shared.active = True
                         elif command in STOP_COMMANDS:
-                            shared["active"] = False
-                            shared["latest"] = None
+                            shared.active = False
                         else:
                             continue
-                        reset_execution(shared)
-                        shared["attempt_id"] = event["metadata"].get(
-                            "episode_attempt_id"
-                        )
+                        _start_episode(shared, reading)
+                        shared.attempt_id = event["metadata"].get("episode_attempt_id")
                         cond.notify_all()
                     continue
 
@@ -354,56 +338,43 @@ def _main_dora(sock, *, config, shm_writer):
                 if event_id != "observation":
                     continue
                 with cond:
-                    if not shared["active"]:
+                    if not shared.active:
                         continue
                     attempt = event["metadata"].get("episode_attempt_id")
-                    # Start fences the first observation, not all later task attempts.
-                    if (
-                        state["previous_observation_id"] is None
-                        and shared["attempt_id"] is not None
-                        and attempt != shared["attempt_id"]
-                    ):
-                        continue
-                    if (
-                        attempt is not None
-                        and shared["attempt_id"] is not None
-                        and attempt != shared["attempt_id"]
-                    ):
-                        _start_episode(state)
+                    if shared.attempt_id is not None and attempt != shared.attempt_id:
+                        if reading.previous_observation_id is None:
+                            # Start named its attempt: an episode does not begin
+                            # with an observation of another one.
+                            continue
+                        if attempt is not None:
+                            # A new attempt without a Start is a new episode.
+                            _start_episode(shared, reading)
                     if attempt is not None:
-                        shared["attempt_id"] = attempt
-                    generation = state["generation"]
-                    _note_observation_id(event["value"], state)
-                    if shared["generation"] != generation:
-                        shared["latest"] = None
-                        reset_execution(shared)
-                    shared["generation"] = generation
-                    latest = shared["latest"]
+                        shared.attempt_id = attempt
+                    generation = shared.generation
+                    _note_observation_id(event["value"], reading)
+                    latest = shared.latest
                     protected = {
-                        shared["in_flight_resource"],
-                        latest.resource if latest is not None else None,
-                        *shared["retained_resources"].values(),
+                        shared.in_flight_resource,
+                        latest.written.resource if latest is not None else None,
+                        *shared.retained_resources.values(),
                     }
 
                 prepared = _prepare_request(
-                    event,
-                    state,
-                    shm_writer,
-                    generation,
-                    protected,
+                    event, reading, shm_writer, generation, protected
                 )
                 with cond:
-                    if shared["active"] and shared["generation"] == generation:
-                        shared["latest"] = prepared
+                    if shared.active and shared.generation == generation:
+                        shared.latest = prepared
                         cond.notify()
         except BaseException as exc:
             with cond:
-                shared["error"] = exc
+                shared.error = exc
         finally:
             with cond:
                 stopped.set()
-                shared["active"] = False
-                shared["latest"] = None
+                shared.active = False
+                shared.latest = None
                 cond.notify_all()
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
@@ -422,12 +393,12 @@ def _main_dora(sock, *, config, shm_writer):
         ):
             session = Session(config, handshake.card)
             with cond:
-                if shared["error"] is not None:
-                    raise shared["error"]
+                if shared.error is not None:
+                    raise shared.error
                 if stopped.is_set():
                     return
                 shm_writer.slot_count = handshake.shm_slot_count
-                state["state_fields"] = handshake.card.state_fields
+                reading.state_fields = handshake.card.state_fields
                 print(
                     f"Policy model: {handshake.card.name}, "
                     f"zero-copy input: {handshake.zero_copy_input}, "
@@ -435,15 +406,13 @@ def _main_dora(sock, *, config, shm_writer):
                     f"prior: {handshake.card.wants_prior}",
                     flush=True,
                 )
-                shared["ready"] = True
+                shared.ready = True
                 # The observer sends nothing until it knows what the model reads.
                 _send_observer_config(node, handshake.card)
                 _send_status(node, "ready", card=handshake.card.raw)
-            _run_requests(
-                node, io, cond, shared, stopped, session, infer_hz=config.infer_hz
-            )
+            _run_requests(node, io, cond, shared, stopped, session)
     except Exception as exc:
-        error = shared["error"]
+        error = shared.error
         if stopped.is_set() and error is None:
             return  # Normal shutdown can interrupt connect/readline.
         error = error or exc
@@ -454,11 +423,12 @@ def _main_dora(sock, *, config, shm_writer):
         reader.join()
 
 
-def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
+def _run_requests(node, io, cond, shared, stopped, session):
+    """Ask the model about the newest observation, at most ``infer_hz`` times a second."""
     last_request_sent_ns = None
     last_submit = None
     last_submit_generation = None
-    submit_interval = 1.0 / infer_hz
+    submit_interval = 1.0 / session.config.infer_hz
     while True:
         wait_start_ns = time.perf_counter_ns()
         with cond:
@@ -466,26 +436,27 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
                 delay = 0.0
                 if (
                     last_submit is not None
-                    and shared["generation"] == last_submit_generation
+                    and shared.generation == last_submit_generation
                 ):
                     delay = last_submit + submit_interval - time.monotonic()
                 if (
-                    shared["latest"] is not None
-                    and shared.get("waiting_chunk") is None
+                    shared.latest is not None
+                    and shared.unanswered_chunk is None
                     and delay <= 0
                 ):
                     break
                 cond.wait(timeout=delay if delay > 0 else None)
-            if shared["error"] is not None:
-                raise shared["error"]
+            if shared.error is not None:
+                raise shared.error
             if stopped.is_set():
                 break
-            prepared = shared["latest"]
-            shared["latest"] = None
-            shared["in_flight_resource"] = prepared.resource
+            prepared = shared.latest
+            shared.latest = None
+            resource = prepared.written.resource
             sequence = prepared.written.store["sequence"]
-            shared["retained_resources"][sequence] = prepared.resource
-            receipts, shared["receipts"] = shared["receipts"], []
+            shared.in_flight_resource = resource
+            shared.retained_resources[sequence] = resource
+            receipts, shared.receipts = shared.receipts, []
         wait_done_ns = time.perf_counter_ns()
 
         session.observe_receipts(receipts)
@@ -501,15 +472,16 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
                 unasked = session.take_unasked()
                 if (
                     unasked is not None
-                    and shared["active"]
-                    and shared["generation"] == prepared.generation
+                    and shared.active
+                    and shared.generation == prepared.generation
                 ):
                     _send_record(node, unasked, session.record_type)
-                shared["retained_resources"].pop(sequence, None)
-                if shared["in_flight_resource"] == prepared.resource:
-                    shared["in_flight_resource"] = None
+                shared.retained_resources.pop(sequence, None)
+                if shared.in_flight_resource == resource:
+                    shared.in_flight_resource = None
             continue
-        request_json = _serialize_request(prepared, context)
+        json_start_ns = time.perf_counter_ns()
+        request_json = json.dumps(context.wire)
         send_start_ns = time.perf_counter_ns()
         request_period_ms = (
             None
@@ -528,48 +500,44 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
         if not response:
             raise ConnectionError("Policy server disconnected")
         received_ns = time.time_ns()
-        result = json.loads(response)
+        reply = json.loads(response)
         response_parsed_ns = time.perf_counter_ns()
 
+        # None when Start, Stop or a new attempt came before the reply.
+        outcome = None
         with cond:
-            # Releases still apply when Start/Stop or a task change discards the actions,
-            # and when the model reports an error.
-            for sequence in result.get("released") or ():
-                shared["retained_resources"].pop(sequence, None)
-            check_reply(result, context.request_id)
-            dropped_stale = (
-                not shared["active"] or shared["generation"] != prepared.generation
-            )
-            actions = {"timing": (result.get("debug") or {}).get("timing", {})}
-            if not dropped_stale:
-                actions = session.complete(context, result, received_ns)
-                if actions["actions"] is not None and (
+            # Releases still apply then, and when the model reports an error.
+            for released in reply.get("released") or ():
+                shared.retained_resources.pop(released, None)
+            check_reply(reply, context.request_id)
+            if shared.active and shared.generation == prepared.generation:
+                outcome = session.complete(context, reply, received_ns)
+                if outcome["actions"] is not None and (
                     session.gated or context.restart
                 ):
-                    # No request while the executor has not answered this chunk.
-                    shared["waiting_chunk"] = context.request_id
-                if _send_actions(node, actions):
-                    session.sent(actions)
-                _send_record(node, actions, session.record_type)
+                    shared.unanswered_chunk = context.request_id
+                if _send_actions(node, outcome):
+                    session.sent(outcome)
+                _send_record(node, outcome, session.record_type)
         loop_done_ns = time.perf_counter_ns()
 
         with cond:
-            if shared["in_flight_resource"] == prepared.resource:
-                shared["in_flight_resource"] = None
+            if shared.in_flight_resource == resource:
+                shared.in_flight_resource = None
 
         if prepared.should_log_timing:
             _print_local_timing(
-                mode="latest",
                 prepared=prepared,
+                reset=context.reset,
+                json_request_ms=(send_start_ns - json_start_ns) / 1e6,
                 t_send_start_ns=send_start_ns,
                 t_request_sent_ns=request_sent_ns,
                 t_response_done_ns=response_done_ns,
                 t_response_parsed_ns=response_parsed_ns,
                 t_loop_done_ns=loop_done_ns,
-                actions=actions,
+                outcome=outcome,
                 request_period_ms=request_period_ms,
                 next_request_wait_ms=(wait_done_ns - wait_start_ns) / 1e6,
-                dropped_stale=dropped_stale,
             )
 
 

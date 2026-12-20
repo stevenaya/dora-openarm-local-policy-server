@@ -34,7 +34,6 @@ class Card:
     dt_ns: tuple | None = None
     origin_lag: float = 0.0
     wants_prior: bool = False
-    params: tuple = ()
     raw: dict = field(default_factory=dict, compare=False)
 
     @property
@@ -50,8 +49,6 @@ class Handshake:
     card: Card
     zero_copy_input: bool
     shm_slot_count: int
-    released: tuple
-    raw: dict = field(default_factory=dict, compare=False)
 
 
 def _history(name, values):
@@ -163,7 +160,6 @@ def parse_card(raw):
         dt_ns=dt_ns,
         origin_lag=lag,
         wants_prior=wants_prior,
-        params=tuple(str(item["name"]) for item in raw.get("params") or ()),
         raw=raw,
     )
 
@@ -187,8 +183,6 @@ def parse_handshake(reply):
         card=parse_card(reply.get("card")),
         zero_copy_input=reply["zero_copy_input"],
         shm_slot_count=int(reply["shm_slot_count"]),
-        released=tuple(reply.get("released") or ()),
-        raw=reply,
     )
 
 
@@ -213,7 +207,6 @@ def build_request(
     state,
     store,
     prior=None,
-    params=None,
     meta=None,
 ):
     """Assemble one inference request.
@@ -237,8 +230,6 @@ def build_request(
     }
     if prior is not None:
         request["prior"] = prior
-    if params:
-        request["params"] = params
     if meta:
         request["meta"] = meta
     return request

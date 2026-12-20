@@ -4,9 +4,10 @@ Call these helpers while holding the node's input condition lock.
 """
 
 
-def reset_execution(state):
-    """Forget the previous attempt's receipts and the chunk being waited for."""
-    state.update(waiting_chunk=None, receipts=[])
+def reset_execution(shared):
+    """Forget the previous attempt's receipts and the chunk the executor owes an answer to."""
+    shared.unanswered_chunk = None
+    shared.receipts = []
 
 
 def read_receipt(value):
@@ -37,19 +38,19 @@ def read_receipt(value):
     return receipt
 
 
-def accept_receipt(state, event):
+def accept_receipt(shared, event):
     """Queue an executor receipt for the request thread; release the gate on an answer.
 
     The receipts themselves are read by the session. Here only the gate is
     kept: no request is sent while the executor has not answered the chunk
-    named in ``waiting_chunk``.
+    named in ``unanswered_chunk``.
     """
     attempt = event["metadata"].get("episode_attempt_id")
-    if not state["active"] or attempt != state["attempt_id"]:
+    if not shared.active or attempt != shared.attempt_id:
         return
     receipt = read_receipt(event["value"])
     if not receipt:
         return
-    state["receipts"].append(receipt)
-    if receipt.get("chunk_id") == state.get("waiting_chunk"):
-        state["waiting_chunk"] = None
+    shared.receipts.append(receipt)
+    if receipt.get("chunk_id") == shared.unanswered_chunk:
+        shared.unanswered_chunk = None
