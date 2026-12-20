@@ -28,7 +28,7 @@ class Rig:
             Config(socket="unused", **settings), self.card, clock=lambda: self.now
         )
 
-    def prepare(self, observation_ns, *, prompt="task", **metadata):
+    def prepare(self, observation_ns, *, prompt="task", params=None, **metadata):
         """Decide what to ask for this observation; None when nothing is asked."""
         written = self.ring.write(
             make_observation(observation_ns, prompt=prompt), self.card.state_fields
@@ -37,6 +37,7 @@ class Rig:
             make_metadata(observation_ns, **metadata),
             written,
             observation_ns + MS,
+            params,
         )
 
     def step(self, observation_ns, *, latency_ns=50 * MS, send=True, **how):
@@ -656,6 +657,7 @@ def test_record_of_every_reply(ring):
         "timing",
         "decision",
         "reply",
+        "params",
         "policy_log",
     ]
     one, two, three = table.to_pylist()
@@ -752,3 +754,16 @@ def test_the_plan_is_the_newest_receipts_alone(ring):
     assert context.wire["prior"]["actions"]["qpos"][0][0] == pytest.approx(
         5.02, abs=1e-4
     )
+
+
+def test_the_episodes_params_go_to_the_model_and_into_the_record(ring):
+    """What the model was told to use is in the request and can be read back afterwards."""
+    rig = Rig(ring)
+    context, action = rig.step(T0, params={"denoising_steps": 4})
+    assert context.wire["params"] == {"denoising_steps": 4}
+    assert json.loads(action["record"]["params"]) == {"denoising_steps": 4}
+    # Without any the model is left to its defaults, and the record says so.
+    rig.adopt(context.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
+    rig.now = T0 + 200 * MS
+    context, action = rig.step(T0 + 180 * MS)
+    assert "params" not in context.wire and action["record"]["params"] is None

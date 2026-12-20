@@ -207,6 +207,7 @@ def build_request(
     state,
     store,
     prior=None,
+    params=None,
     meta=None,
 ):
     """Assemble one inference request.
@@ -230,6 +231,8 @@ def build_request(
     }
     if prior is not None:
         request["prior"] = prior
+    if params:
+        request["params"] = params
     if meta:
         request["meta"] = meta
     return request

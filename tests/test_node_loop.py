@@ -292,9 +292,11 @@ def test_stop_and_go_asks_again_only_from_an_observation_at_rest(monkeypatch, tm
 class AttemptsNode(Node):
     """Start attempt "a" among leftovers of an older one, then change the task to "b"."""
 
+    start = {}  # more metadata of the start command
+
     def put(self, kind, value, attempt):
         """Queue one input; an attempt of None leaves the id out."""
-        metadata = {} if kind == "command" else make_metadata(value)
+        metadata = dict(self.start) if kind == "command" else make_metadata(value)
         metadata.pop("episode_attempt_id", None)
         if attempt is not None:
             metadata["episode_attempt_id"] = attempt
@@ -346,6 +348,34 @@ def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
         for name, _, metadata in node.outputs
         if name == "actions"
     ] == ["a", "b"]
+
+
+def start_with_params(monkeypatch, tmp_path, policy_params):
+    """Run the attempts scenario with these parameters on Start; return what was asked."""
+    model, node = FakeModel(horizon=3), AttemptsNode()
+    node.start = {"policy_params": policy_params}
+    _, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=node,
+        infer_hz=1000,
+    )
+    return [request.get("params") for request in model.requests], error
+
+
+def test_start_sets_the_model_params_of_the_whole_episode(monkeypatch, tmp_path):
+    """Every request until the next Start carries them, a task change included."""
+    assert start_with_params(monkeypatch, tmp_path, '{"denoising_steps": 4}') == (
+        [{"denoising_steps": 4}] * 2,
+        None,
+    )
+
+
+def test_params_the_node_cannot_read_are_an_error(monkeypatch, tmp_path):
+    """They are not silently replaced by the model's defaults."""
+    requests, error = start_with_params(monkeypatch, tmp_path, "denoising_steps=4")
+    assert requests == [] and "policy_params must be a JSON object" in str(error)
 
 
 def test_a_start_without_an_attempt_id_is_an_error(monkeypatch, tmp_path):

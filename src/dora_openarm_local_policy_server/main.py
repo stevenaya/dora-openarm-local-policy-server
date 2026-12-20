@@ -90,6 +90,8 @@ class _Shared:
     # The attempt being served: Start's, then that of the observations when the
     # task changes without a Start. Whatever belongs to another one is dropped.
     attempt_id: str | None = None
+    # The model parameters Start set for the episode; every request carries them.
+    params: dict = field(default_factory=dict)
     latest: _PreparedRequest | None = None  # the newest observation not yet asked about
     error: BaseException | None = None
     # Ring slots that must not be overwritten: the one being asked about, and
@@ -99,6 +101,20 @@ class _Shared:
     receipts: list = field(default_factory=list)
     # The chunk the executor has not answered yet; no request is sent meanwhile.
     unanswered_chunk: str | None = None
+
+
+def _start_params(metadata):
+    """Read the model parameters a start command sets for its episode: a JSON object."""
+    text = metadata.get("policy_params")
+    if text is None:
+        return {}
+    try:
+        params = json.loads(text)
+    except (TypeError, ValueError):
+        params = None
+    if not isinstance(params, dict):
+        raise RuntimeError("A start command's policy_params must be a JSON object")
+    return params
 
 
 def _format_ms(value):
@@ -319,7 +335,7 @@ def _main_dora(sock, *, config, shm_writer):
                 event_id = event["id"]
                 if event_id == "command":
                     command = event["value"][0].as_py()
-                    attempt = None
+                    attempt, params = None, {}
                     with cond:
                         if command in START_COMMANDS:
                             if not shared.ready:
@@ -329,12 +345,14 @@ def _main_dora(sock, *, config, shm_writer):
                                 raise RuntimeError(
                                     "A start command needs episode_attempt_id in its metadata"
                                 )
+                            params = _start_params(event["metadata"])
                             shared.active = True
                         elif command in STOP_COMMANDS:
                             shared.active = False
                         else:
                             continue
                         _turn_to(shared, reading, attempt)
+                        shared.params = params
                         cond.notify_all()
                     continue
 
@@ -457,11 +475,12 @@ def _run_requests(node, io, cond, shared, stopped, session):
             shared.in_flight_resource = resource
             shared.retained_resources[sequence] = resource
             receipts, shared.receipts = shared.receipts, []
+            params = shared.params
         wait_done_ns = time.perf_counter_ns()
 
         session.observe_receipts(receipts)
         context = session.prepare(
-            prepared.metadata, prepared.written, prepared.received_ns
+            prepared.metadata, prepared.written, prepared.received_ns, params
         )
         if context is None:
             # Nothing is asked of the model for this observation; wait for the next one.

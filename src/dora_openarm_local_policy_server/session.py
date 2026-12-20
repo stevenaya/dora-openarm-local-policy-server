@@ -115,6 +115,8 @@ def record_type(card):
                     ]
                 ),
             ),
+            # The model parameters sent with the request, as JSON text; null: none.
+            ("params", pa.string()),
             # Whatever the model logged, as JSON text.
             ("policy_log", pa.string()),
         ]
@@ -163,6 +165,7 @@ class RequestContext:
     # Restart only: when the previous plan ended (0 at the start of an episode).
     rest_ns: int | None
     prior: dict | None  # as recorded: chunk_id, frozen, actions
+    params: dict  # the model parameters sent
     sent_ns: int
     delay_estimate_ns: float | None
     observation: dict  # as recorded
@@ -306,10 +309,11 @@ class Session:
                     f"but the observation's state is made of {list(parts)}"
                 )
 
-    def prepare(self, metadata, written, received_ns=None):
+    def prepare(self, metadata, written, received_ns=None, params=None):
         """Decide reset, restart, takeover and prior for one observation; no model or image work.
 
-        ``written`` describes the observation as the ring writer stored it.
+        ``written`` describes the observation as the ring writer stored it;
+        ``params`` are the model parameters set for the episode.
         Returns None when nothing is asked of the model for this observation:
         while a plan is running that is the case in stop-and-go, and when no
         chunk could take over in time. Once the executor reports the plan
@@ -397,6 +401,7 @@ class Session:
             },
             store=written.store,
             prior=wire_prior,
+            params=params,
             meta={key: value for key, value in meta.items() if value is not None},
         )
         self.observations.appendleft(observation_ns)
@@ -411,6 +416,7 @@ class Session:
             takeover=takeover,
             rest_ns=self.rest_ns,
             prior=prior,
+            params=params or {},
             sent_ns=sent_ns,
             delay_estimate_ns=estimate,
             observation=observation,
@@ -577,6 +583,7 @@ class Session:
             },
             "decision": {"restart": context.restart, "discard_reason": discard},
             "reply": reply_record,
+            "params": _text(context.params or None),
             "policy_log": _text((reply.get("debug") or {}).get("log")),
         }
         response = {

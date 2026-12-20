@@ -142,8 +142,12 @@ camera sent and the state fields the card lists into one ring slot.
   action field. Only times the plan covers are sent, so it can be shorter than
   the horizon. `frozen` counts rows of the model's chunk: that many will already
   have been executed when it takes over. It can exceed the rows of the prior.
-- `params` is part of the protocol for per-request model parameters; the node
-  sends none yet. `meta` is for logs — a model must not depend on it.
+- `params` are the model parameters the start command set for the episode: the
+  JSON object in its `policy_params` metadata, sent unchanged with every request
+  until the next Start. Without it the request has no `params` and the model
+  uses its defaults. The model checks them against its card; a name it did not
+  declare or an invalid value is an error reply.
+- `meta` is for logs — a model must not depend on it.
 
 ## Reply
 
@@ -179,7 +183,8 @@ The node waits for `infer_hz` before selecting that observation, not afterwards,
 so slow models do not cause catch-up bursts.
 
 An episode is one `episode_attempt_id`. A start command has to carry it, and so
-has every observation. Start names the attempt the episode begins with:
+has every observation. A start command may also carry `policy_params`, the
+model parameters of the episode as JSON text. Start names the attempt the episode begins with:
 observations of another one that are still on their way are dropped. A new
 attempt id on a later observation, a task change without a Start, begins a new
 episode. An observation id that goes back within an episode is only warned
@@ -375,6 +380,7 @@ is null.
 | | `window_start` | int64 | first row handed to the executor; null when discarded |
 | | `window_rows` | int64 | number of rows handed to the executor |
 | | `actions` | list of `{timestamp_ns, action{…}}` | the model's full reply; each row with the time it is meant for, always absolute |
+| `params` | | string | JSON of the `params` sent with the request; null when there were none |
 | `policy_log` | | string | JSON of the model's `debug.log` |
 
 The rows handed to the executor are `reply.actions[window_start : window_start +
