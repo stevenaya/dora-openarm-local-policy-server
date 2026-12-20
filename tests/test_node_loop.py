@@ -289,6 +289,82 @@ def test_stop_and_go_asks_again_only_from_an_observation_at_rest(monkeypatch, tm
     assert second["observation"]["timestamp_ns"] == T0 + 60
 
 
+class AttemptsNode(Node):
+    """Start attempt "a" among leftovers of an older one, then change the task to "b"."""
+
+    def put(self, kind, value, attempt):
+        """Queue one input; an attempt of None leaves the id out."""
+        metadata = {} if kind == "command" else make_metadata(value)
+        metadata.pop("episode_attempt_id", None)
+        if attempt is not None:
+            metadata["episode_attempt_id"] = attempt
+        self.events.put(
+            {
+                "type": "INPUT",
+                "id": kind,
+                "value": pa.array([value])
+                if kind == "command"
+                else make_observation(value),
+                "metadata": metadata,
+            }
+        )
+
+    def send_output(self, name, values, metadata):
+        """Record the output and queue what the scenario does next."""
+        self.outputs.append((name, values, metadata))
+        records = [output for output in self.outputs if output[0] == "record"]
+        if name == "status" and values[0].as_py() == "ready":
+            self.put("command", "start", "a")
+            self.put("observation", T0, "old")  # still on its way when Start came
+            self.put("observation", T0 + 10, "a")
+        elif name == "record" and len(records) == 1:
+            self.put("observation", T0 + 20, "b")  # the task changed, without a Start
+        elif name == "record" or (name == "status" and values[0].as_py() == "error"):
+            self.events.put({"type": "STOP"})
+
+
+def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
+    monkeypatch, tmp_path
+):
+    """Start's attempt fences what came before; a new attempt later is a new episode."""
+    model = FakeModel(horizon=3)
+    node, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=AttemptsNode(),
+        infer_hz=1000,
+    )
+    assert error is None
+    assert [
+        (request["obs"]["t_ns"], request["meta"]["attempt"], request["reset"])
+        for request in model.requests
+    ] == [(T0 + 10, "a", True), (T0 + 20, "b", True)]
+    # Each chunk goes to the executor under its own attempt.
+    assert [
+        metadata["episode_attempt_id"]
+        for name, _, metadata in node.outputs
+        if name == "actions"
+    ] == ["a", "b"]
+
+
+def test_a_start_without_an_attempt_id_is_an_error(monkeypatch, tmp_path):
+    """Nothing could tell this episode's observations and receipts from another's."""
+
+    class Unnamed(AttemptsNode):
+        def send_output(self, name, values, metadata):
+            self.outputs.append((name, values, metadata))
+            if name == "status" and values[0].as_py() == "ready":
+                self.put("command", "start", None)
+
+    model = FakeModel(horizon=3)
+    node, error = run(
+        monkeypatch, tmp_path, lambda io: serve_connection(io, model), node=Unnamed()
+    )
+    assert "episode_attempt_id" in str(error) and statuses(node)[-1][0] == "error"
+    assert model.requests == []
+
+
 def test_the_transport_log_has_what_the_latency_analysis_reads(
     monkeypatch, tmp_path, capsys
 ):

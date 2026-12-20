@@ -178,13 +178,17 @@ A reader keeps the latest unsent observation while one inference is in flight.
 The node waits for `infer_hz` before selecting that observation, not afterwards,
 so slow models do not cause catch-up bursts.
 
-Start and a change of the running task's attempt id advance a local generation.
-An observation id that goes back within an episode is only warned about; every
-request's record keeps the id. Stop/Intervene disable output. Replies from older
-generations are discarded before any row is selected. Publication and the
-generation check share one lock. An in-flight model call is not cancelled.
+An episode is one `episode_attempt_id`. A start command has to carry it, and so
+has every observation. Start names the attempt the episode begins with:
+observations of another one that are still on their way are dropped. A new
+attempt id on a later observation, a task change without a Start, begins a new
+episode. An observation id that goes back within an episode is only warned
+about; every request's record keeps the id. Stop/Intervene disable output.
+Replies for another attempt than the current one are discarded before any row
+is selected. Publication and that check share one lock. An in-flight model call
+is not cancelled.
 
-`reset: true` is sent on a new generation and repeated until a reply has been
+`reset: true` is sent on a new episode and repeated until a reply has been
 accepted. A prompt change is not signalled. The prompt is in every request, so a
 model whose state depends on it compares the prompts itself; execution continues
 across the change, prior included.
@@ -301,7 +305,7 @@ chunk as a whole:
 | `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
 | `reset` | `true`: the chunk was not computed from the running plan (a restart) |
 | `prior_chunk_id` | the plan the prior was sampled from |
-| `episode_attempt_id` | the observation's, when it has one |
+| `episode_attempt_id` | the observation's |
 
 Nothing else of the observation metadata is passed on.
 

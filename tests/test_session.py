@@ -28,13 +28,12 @@ class Rig:
             Config(socket="unused", **settings), self.card, clock=lambda: self.now
         )
 
-    def prepare(self, observation_ns, *, generation=1, prompt="task", **metadata):
+    def prepare(self, observation_ns, *, prompt="task", **metadata):
         """Decide what to ask for this observation; None when nothing is asked."""
         written = self.ring.write(
             make_observation(observation_ns, prompt=prompt), self.card.state_fields
         )
         return self.session.prepare(
-            generation,
             make_metadata(observation_ns, **metadata),
             written,
             observation_ns + MS,
@@ -558,7 +557,7 @@ def test_a_new_episode_resets_and_restarts_but_a_prompt_change_continues(ring):
     # An observation without a prompt is sent with an empty one, not the last one seen.
     context, _ = rig.step(T0 + 2, prompt=None)
     assert context.wire["obs"]["prompt"] == ""
-    context, action = rig.step(T0 + 3, generation=2, prompt="another task")
+    context, action = rig.step(T0 + 3, episode_attempt_id="next", prompt="another task")
     assert context.wire["reset"] and context.restart and action["metadata"]["reset"]
 
 

@@ -21,9 +21,6 @@ LOGGER = logging.getLogger(__name__)
 
 # A row this close before the skip boundary counts as on it.
 _SKIP_SLACK_NS = 1_000
-# What the executor reads from a chunk; nothing else of the observation
-# metadata is passed downstream.
-_EXECUTOR_METADATA = ("episode_attempt_id",)
 
 
 def record_type(card):
@@ -219,7 +216,8 @@ class Session:
         )
         self.delay_ns = round(config.observation_delay_ms * 1e6)
         self.record_type = record_type(card)
-        self.generation = None
+        # The attempt of the last observation; another one is a new episode.
+        self.attempt_id = None
         self.reset_pending = True
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
@@ -308,7 +306,7 @@ class Session:
                     f"but the observation's state is made of {list(parts)}"
                 )
 
-    def prepare(self, generation, metadata, written, received_ns=None):
+    def prepare(self, metadata, written, received_ns=None):
         """Decide reset, restart, takeover and prior for one observation; no model or image work.
 
         ``written`` describes the observation as the ring writer stored it.
@@ -317,9 +315,10 @@ class Session:
         chunk could take over in time. Once the executor reports the plan
         completed, the first observation taken after that starts afresh.
         """
-        if generation != self.generation:
+        attempt_id = metadata["episode_attempt_id"]
+        if attempt_id != self.attempt_id:
             # A new episode: nothing before it relates to what follows.
-            self.generation = generation
+            self.attempt_id = attempt_id
             self.reset_pending = True
             self.plan.clear()
             self.observations.clear()
@@ -376,10 +375,7 @@ class Session:
             }
         self.wait_reason = None
 
-        meta = {
-            "episode": metadata.get("episode_number"),
-            "attempt": metadata.get("episode_attempt_id"),
-        }
+        meta = {"episode": metadata.get("episode_number"), "attempt": attempt_id}
         request_id = uuid.uuid4().hex
         wire = protocol.build_request(
             request_id=request_id,
@@ -515,12 +511,11 @@ class Session:
             if seen - self.delay_ns <= context.rest_ns:
                 discard = "policy_now_ns is not after the end of the previous plan"
 
+        # Of the observation's metadata the executor is only told the attempt.
         metadata = {
-            key: context.metadata[key]
-            for key in _EXECUTOR_METADATA
-            if context.metadata.get(key) is not None
+            "episode_attempt_id": context.metadata["episode_attempt_id"],
+            "reset": bool(context.restart and discard is None),
         }
-        metadata["reset"] = bool(context.restart and discard is None)
         takeover = context.takeover
         selected, row_times = None, []
         reply_record = {"chunk_id": context.request_id, "policy_now_ns": policy_now}
@@ -636,8 +631,7 @@ class Session:
 
 def _record_metadata(metadata):
     """Name the episode a record belongs to."""
-    attempt = metadata.get("episode_attempt_id")
-    return {} if attempt is None else {"episode_attempt_id": attempt}
+    return {"episode_attempt_id": metadata["episode_attempt_id"]}
 
 
 def _text(value):

@@ -61,8 +61,12 @@ class _PreparedRequest:
     ready_ns: int
     event_period_ms: float | None
     prepare_input_ms: float
-    generation: int
     should_log_timing: bool
+
+    @property
+    def attempt_id(self):
+        """The attempt the observation was taken in."""
+        return self.metadata["episode_attempt_id"]
 
 
 @dataclass
@@ -83,7 +87,8 @@ class _Shared:
 
     ready: bool = False  # the model has answered the handshake
     active: bool = False  # between Start and Stop
-    generation: int = 0  # counts episodes
+    # The attempt being served: Start's, then that of the observations when the
+    # task changes without a Start. Whatever belongs to another one is dropped.
     attempt_id: str | None = None
     latest: _PreparedRequest | None = None  # the newest observation not yet asked about
     error: BaseException | None = None
@@ -100,9 +105,9 @@ def _format_ms(value):
     return "NA" if value is None else f"{value:.2f}ms"
 
 
-def _start_episode(shared, reader):
-    """Begin a new episode: nothing of the previous one is asked about or answered."""
-    shared.generation += 1
+def _turn_to(shared, reader, attempt_id):
+    """Serve another attempt (None: none): nothing of the previous one is asked or answered."""
+    shared.attempt_id = attempt_id
     shared.latest = None
     reset_execution(shared)
     reader.previous_observation_id = None
@@ -126,7 +131,7 @@ def _note_observation_id(observation, reader):
     reader.previous_observation_id = observation_id
 
 
-def _prepare_request(event, reader, shm_writer, generation, protected_resources=()):
+def _prepare_request(event, reader, shm_writer, protected_resources=()):
     received_ns = time.time_ns()
     event_ns = time.perf_counter_ns()
     event_period_ms = (
@@ -148,7 +153,6 @@ def _prepare_request(event, reader, shm_writer, generation, protected_resources=
         ready_ns=ready_ns,
         event_period_ms=event_period_ms,
         prepare_input_ms=(ready_ns - event_ns) / 1e6,
-        generation=generation,
         should_log_timing=(
             reader.timing_every > 0 and reader.timing_index % reader.timing_every == 0
         ),
@@ -315,17 +319,22 @@ def _main_dora(sock, *, config, shm_writer):
                 event_id = event["id"]
                 if event_id == "command":
                     command = event["value"][0].as_py()
+                    attempt = None
                     with cond:
                         if command in START_COMMANDS:
                             if not shared.ready:
                                 continue
+                            attempt = event["metadata"].get("episode_attempt_id")
+                            if not isinstance(attempt, str) or not attempt:
+                                raise RuntimeError(
+                                    "A start command needs episode_attempt_id in its metadata"
+                                )
                             shared.active = True
                         elif command in STOP_COMMANDS:
                             shared.active = False
                         else:
                             continue
-                        _start_episode(shared, reading)
-                        shared.attempt_id = event["metadata"].get("episode_attempt_id")
+                        _turn_to(shared, reading, attempt)
                         cond.notify_all()
                     continue
 
@@ -341,17 +350,13 @@ def _main_dora(sock, *, config, shm_writer):
                     if not shared.active:
                         continue
                     attempt = event["metadata"].get("episode_attempt_id")
-                    if shared.attempt_id is not None and attempt != shared.attempt_id:
-                        if reading.previous_observation_id is None:
-                            # Start named its attempt: an episode does not begin
-                            # with an observation of another one.
+                    if attempt != shared.attempt_id:
+                        if attempt is None or reading.previous_observation_id is None:
+                            # Left over from before Start, which names the
+                            # attempt an episode begins with.
                             continue
-                        if attempt is not None:
-                            # A new attempt without a Start is a new episode.
-                            _start_episode(shared, reading)
-                    if attempt is not None:
-                        shared.attempt_id = attempt
-                    generation = shared.generation
+                        # The task changed without a Start: a new episode.
+                        _turn_to(shared, reading, attempt)
                     _note_observation_id(event["value"], reading)
                     latest = shared.latest
                     protected = {
@@ -360,11 +365,9 @@ def _main_dora(sock, *, config, shm_writer):
                         *shared.retained_resources.values(),
                     }
 
-                prepared = _prepare_request(
-                    event, reading, shm_writer, generation, protected
-                )
+                prepared = _prepare_request(event, reading, shm_writer, protected)
                 with cond:
-                    if shared.active and shared.generation == generation:
+                    if shared.active and shared.attempt_id == attempt:
                         shared.latest = prepared
                         cond.notify()
         except BaseException as exc:
@@ -427,17 +430,14 @@ def _run_requests(node, io, cond, shared, stopped, session):
     """Ask the model about the newest observation, at most ``infer_hz`` times a second."""
     last_request_sent_ns = None
     last_submit = None
-    last_submit_generation = None
+    last_submit_attempt = None
     submit_interval = 1.0 / session.config.infer_hz
     while True:
         wait_start_ns = time.perf_counter_ns()
         with cond:
             while not stopped.is_set():
                 delay = 0.0
-                if (
-                    last_submit is not None
-                    and shared.generation == last_submit_generation
-                ):
+                if last_submit is not None and shared.attempt_id == last_submit_attempt:
                     delay = last_submit + submit_interval - time.monotonic()
                 if (
                     shared.latest is not None
@@ -461,10 +461,7 @@ def _run_requests(node, io, cond, shared, stopped, session):
 
         session.observe_receipts(receipts)
         context = session.prepare(
-            prepared.generation,
-            prepared.metadata,
-            prepared.written,
-            prepared.received_ns,
+            prepared.metadata, prepared.written, prepared.received_ns
         )
         if context is None:
             # Nothing is asked of the model for this observation; wait for the next one.
@@ -473,7 +470,7 @@ def _run_requests(node, io, cond, shared, stopped, session):
                 if (
                     unasked is not None
                     and shared.active
-                    and shared.generation == prepared.generation
+                    and shared.attempt_id == prepared.attempt_id
                 ):
                     _send_record(node, unasked, session.record_type)
                 shared.retained_resources.pop(sequence, None)
@@ -489,7 +486,7 @@ def _run_requests(node, io, cond, shared, stopped, session):
             else (send_start_ns - last_request_sent_ns) / 1e6
         )
         last_submit = time.monotonic()
-        last_submit_generation = prepared.generation
+        last_submit_attempt = prepared.attempt_id
         io.write(request_json + "\n")
         io.flush()
         request_sent_ns = time.perf_counter_ns()
@@ -510,7 +507,7 @@ def _run_requests(node, io, cond, shared, stopped, session):
             for released in reply.get("released") or ():
                 shared.retained_resources.pop(released, None)
             check_reply(reply, context.request_id)
-            if shared.active and shared.generation == prepared.generation:
+            if shared.active and shared.attempt_id == prepared.attempt_id:
                 outcome = session.complete(context, reply, received_ns)
                 if outcome["actions"] is not None and (
                     session.gated or context.restart
