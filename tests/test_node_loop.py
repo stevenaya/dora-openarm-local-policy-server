@@ -310,8 +310,6 @@ class AttemptsNode(Node):
         self.outputs.append((name, values, metadata))
         records = [output for output in self.outputs if output[0] == "record"]
         if name == "status" and values[0].as_py() == "ready":
-            # Before Start nothing is asked, whatever the observation says of itself.
-            self.put("observation", T0 - 10, None)
             self.put("command", "start", "a")
             self.put("observation", T0, "old")  # still on its way when Start came
             self.put("observation", T0 + 10, "a")
@@ -324,7 +322,7 @@ class AttemptsNode(Node):
 def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
     monkeypatch, tmp_path
 ):
-    """Nothing is asked before Start or of another attempt's leftovers; a new attempt later is a new episode."""
+    """Start's attempt fences what came before; a new attempt later is a new episode."""
     model = FakeModel(horizon=3)
     node, error = run(
         monkeypatch,
@@ -465,6 +463,24 @@ def test_an_input_the_model_keeps_is_not_overwritten_until_it_is_released(
     # Five observations later the kept input is still there; released, its slot
     # is used again within the next four.
     assert seen[6] == 1.0 and seen[10] != 1.0
+
+
+def test_nothing_is_asked_before_start(monkeypatch, tmp_path):
+    """An observation that comes while no episode runs is not shown to the model."""
+
+    class NoStart(AttemptsNode):
+        def send_output(self, name, values, metadata):
+            self.outputs.append((name, values, metadata))
+            if name == "status" and values[0].as_py() == "ready":
+                self.put("observation", T0, None)
+                threading.Timer(0.3, self.events.put, [{"type": "STOP"}]).start()
+
+    model = FakeModel(horizon=3)
+    node, error = run(
+        monkeypatch, tmp_path, lambda io: serve_connection(io, model), node=NoStart()
+    )
+    assert error is None and model.requests == []
+    assert {name for name, _, _ in node.outputs} == {"status"}
 
 
 class StoppedWhileAsking(Node):
