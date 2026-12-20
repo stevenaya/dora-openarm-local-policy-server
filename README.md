@@ -8,8 +8,8 @@ The model only predicts.
 
 - For a model on this machine (`socket`) observations travel through a
   shared-memory ring and the message carries their description; for a model on
-  another machine (`url`) they are in the message, sent by HTTP. Messages are
-  msgpack.
+  another machine (`url`) their bytes follow the message, sent by HTTP.
+  Messages are msgpack.
 - Settings come from the experiment file's `policy_node` section, passed whole
   as JSON in `POLICY_NODE`.
 - The node neither blends nor filters commands; that remains in the executor.

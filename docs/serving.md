@@ -66,10 +66,11 @@ map with exactly three keys:
 | `data` | binary | the values, row-major, `prod(shape) * itemsize` bytes |
 
 Actions, in a reply and in a `prior`, are always such arrays: float32
-`[rows, width]`. The observation's images and state are such arrays when they
-travel in the message (`url`). When they stay in shared memory (`socket`), each
-is described by `{dtype, shape, offset}` instead, and `obs.store` names the ring
-slot the offsets count from.
+`[rows, width]`. The observation's images and state are large and never packed
+into the message: each is described by `{dtype, shape, offset}`. With `socket`
+they stay in shared memory and `obs.store` names the ring slot the offsets count
+from; with `url` there is no `obs.store`, and the offsets count from the bytes
+that follow the message in the request body.
 
 ### The two ways
 
@@ -79,9 +80,12 @@ session: a disconnect resets the model, there is no reconnect or replay. Images
 and state stay in the shared-memory ring, and the model reads them there.
 
 **`url`**: one HTTP(S) connection, kept open and reopened when it breaks. `GET`
-answers the handshake; a `POST` carries one request with the observation's
-arrays in it, and the reply body is the reply message (`application/msgpack`
-both ways). The node sends the token in the environment variable
+answers the handshake. A `POST` body is the request message followed by the
+bytes the observation's arrays lie in, sent as they are in the ring and never
+packed; the header `Message-Length` gives the length of the message, so the
+receiver reads the rest straight into memory of its own
+(`application/octet-stream`). The reply body is the reply message
+(`application/msgpack`). The node sends the token in the environment variable
 `OPENARM_POLICY_TOKEN`, when set, as `Authorization: Bearer …`; it is not a
 setting, so it is in no experiment file. `https` certificates are checked
 against the system's. Images are sent as they are, uncompressed. One service

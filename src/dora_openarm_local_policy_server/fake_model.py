@@ -46,6 +46,15 @@ def _exact(name, value, allowed, required=None):
         )
 
 
+def _described(buffer, base, payload_size, item):
+    """Copy out one array described by ``{dtype, shape, offset}`` in a payload."""
+    dtype, shape = np.dtype(item["dtype"]), tuple(item["shape"])
+    nbytes = int(np.prod(shape)) * dtype.itemsize
+    if not 0 <= item["offset"] <= payload_size - nbytes:
+        raise ValueError("an array lies outside the payload")
+    return np.ndarray(shape, dtype, buffer, offset=base + item["offset"]).copy()
+
+
 class FakeModel:
     """Validate requests and answer with a hold-still trajectory."""
 
@@ -126,10 +135,6 @@ class FakeModel:
 
     def _array(self, store, item):
         """Read one array the request left in the ring."""
-        dtype, shape = np.dtype(item["dtype"]), tuple(item["shape"])
-        nbytes = int(np.prod(shape)) * dtype.itemsize
-        if not 0 <= item["offset"] <= store["payload_size"] - nbytes:
-            raise ValueError("an array lies outside the payload")
         if store["ring_size"] != store["slot_count"] * store["slot_size"]:
             raise ValueError("store: ring_size must equal slot_count * slot_size")
         if not 0 <= store["slot"] < store["slot_count"]:
@@ -143,8 +148,8 @@ class FakeModel:
                     source.fileno(), store["ring_size"], access=mmap.ACCESS_READ
                 )
             self._path = store["path"]
-        offset = store["slot"] * store["slot_size"] + item["offset"]
-        return np.ndarray(shape, dtype, self._mapping, offset=offset).copy()
+        base = store["slot"] * store["slot_size"]
+        return _described(self._mapping, base, store["payload_size"], item)
 
     def _policy_now(self, request):
         """Say which observation the actions start from, like a model that lags.
@@ -158,11 +163,11 @@ class FakeModel:
         del self._seen[int(np.ceil(self.origin_lag)) + 1 :]
         return self._seen[min(int(np.ceil(self.origin_lag)), len(self._seen) - 1)]
 
-    def infer(self, request):
+    def infer(self, request, payload=None):
         """Check one request against the protocol and return a reply.
 
         The observation's arrays lie in the ring ``obs.store`` names, or,
-        without it, in the request itself.
+        without it, in ``payload``: the bytes that came after the message.
         """
         started = time.perf_counter()
         _exact("request", request, _REQUEST_KEYS, _REQUEST_REQUIRED)
@@ -176,10 +181,9 @@ class FakeModel:
         for group in ("images", "state"):
             _exact(f"obs.{group}", obs[group], {"dt_ns", "arrays"})
             for item in obs[group]["arrays"].values():
-                if store is not None:
-                    _exact(f"obs.{group}.arrays[]", item, _ARRAY_KEYS)
-                elif not isinstance(item, np.ndarray):
-                    raise ValueError(f"obs.{group}.arrays must hold the arrays")
+                _exact(f"obs.{group}.arrays[]", item, _ARRAY_KEYS)
+        if store is None and payload is None:
+            raise ValueError("obs.store is missing and no arrays came with the request")
         if obs["images"]["arrays"]:
             raise ValueError("obs.images has cameras although the card asks for none")
         if list(obs["state"]["arrays"]) != ["qpos"]:
@@ -187,6 +191,8 @@ class FakeModel:
         position = obs["state"]["arrays"]["qpos"]
         if store is not None:
             position = self._array(store, position)
+        else:
+            position = _described(payload, 0, len(payload), position)
         history = obs["state"]["dt_ns"]
         if (
             len(history) != len(position)

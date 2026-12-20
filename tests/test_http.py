@@ -1,4 +1,4 @@
-"""The node's loop against a model reached by HTTP: the arrays travel in the request."""
+"""The node's loop against a model reached by HTTP: the arrays travel after the message."""
 
 import http.server
 import logging
@@ -27,6 +27,7 @@ class Service(http.server.ThreadingHTTPServer):
         self.model, self.token = model, token
         self.lost, self.lost_for = lost, lost_for
         self.tokens = []  # the Authorization header of every request
+        self.payloads = []  # the bytes after the message of every request the model got
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -37,7 +38,7 @@ class Service(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """GET: the handshake. POST: one request with its arrays in it."""
+    """GET: the handshake. POST: one request message, then the bytes of its arrays."""
 
     protocol_version = "HTTP/1.1"
 
@@ -69,7 +70,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(self.server.lost_for)
             self.close_connection = True
             return
-        self._send(200, self.server.model.infer(unpack(body)))
+        head = int(self.headers["Message-Length"])
+        self.server.payloads.append(body[head:])
+        self._send(200, self.server.model.infer(unpack(body[:head]), body[head:]))
 
     def log_message(self, *args):  # noqa: D102
         pass
@@ -96,13 +99,14 @@ def run(monkeypatch, tmp_path, service, node=None, environ=None, **settings):
     return node, error
 
 
-def test_the_arrays_travel_in_the_request(monkeypatch, tmp_path):
-    """The model is sent the state itself, not where it lies in a ring."""
+def test_the_arrays_travel_after_the_message(monkeypatch, tmp_path):
+    """The model is sent the state itself, not the ring it lies in."""
     model = FakeModel(horizon=3, state_history_dt_ns=(-50_000_000, 0))
+    service = Service(model)
     node, error = run(
         monkeypatch,
         tmp_path,
-        Service(model),
+        service,
         node=Node(make_observation(T0, value=0.25, state_dt_ns=(-50_000_000, 0))),
     )
     assert error is None and [status for status, _ in statuses(node)] == [
@@ -110,10 +114,14 @@ def test_the_arrays_travel_in_the_request(monkeypatch, tmp_path):
         "ready",
     ]
     (request,) = model.requests
-    # No ring is named: the two rows the observer sent are in the message.
+    # No ring is named: the two rows the observer sent lie in the bytes after
+    # the message, where the message says.
     assert "store" not in request["obs"]
-    (qpos,) = request["obs"]["state"]["arrays"].values()
-    assert qpos.dtype == np.float32 and qpos.tolist() == [[0.25] * 16, [1.25] * 16]
+    (described,) = request["obs"]["state"]["arrays"].values()
+    assert described["dtype"] == "<f4" and described["shape"] == [2, 16]
+    (payload,) = service.payloads
+    qpos = np.frombuffer(payload, "<f4", 32, described["offset"]).reshape(2, 16)
+    assert qpos.tolist() == [[0.25] * 16, [1.25] * 16]
     (actions,) = [values for name, values, _ in node.outputs if name == "actions"]
     # The stand-in model holds the newest pose it was sent: row 1 of the state.
     assert actions.field("action").field("qpos")[0].as_py() == [1.25] * 16

@@ -238,14 +238,10 @@ class SharedMemoryRingWriter:
             bytes_written=payload_size,
         )
 
-    def view(self, store, item):
-        """Return one written array in place; the ring cannot be closed while it lives."""
-        return np.ndarray(
-            item["shape"],
-            item["dtype"],
-            self.mapping,
-            offset=store["slot"] * self.slot_size + item["offset"],
-        )
+    def payload(self, store):
+        """Return the bytes of one written slot in place; the ring cannot be closed while they are held."""
+        base = store["slot"] * self.slot_size
+        return memoryview(self.mapping)[base : base + store["payload_size"]]
 
     def close(self):
         """Close and unlink the application-owned ring."""

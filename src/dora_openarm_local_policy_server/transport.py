@@ -14,9 +14,9 @@
 
 """The two ways a request reaches the model.
 
-The message is the same either way. A local model is told where in the ring
-the observation's arrays lie; a model reached by HTTP is sent them in the
-message, in one POST.
+The message describes the observation's arrays the same either way. A local
+model is told the ring slot they lie in; a model reached by HTTP is sent the
+slot's bytes after the message, in one POST.
 """
 
 import contextlib
@@ -30,6 +30,9 @@ import urllib.parse
 
 from dora_openarm_local_policy_server.protocol import parse_handshake
 from dora_openarm_local_policy_server.wire import Channel, arrays, pack, unpack
+
+# The HTTP header giving the length of the message a request body starts with.
+MESSAGE_LENGTH = "Message-Length"
 
 # The environment variable holding the access token of a model reached by HTTP.
 TOKEN_ENV_VAR = "OPENARM_POLICY_TOKEN"
@@ -112,9 +115,11 @@ class SocketTransport:
 class HttpTransport:
     """A model reached by HTTP(S): the arrays travel in the request body.
 
-    GET answers the handshake. POST carries the request with the arrays in
-    it, read from the ring; the reply is the message a local model sends. A request that gets no reply is reported, not raised:
-    the network may be back for the next one.
+    GET answers the handshake. A POST body is the request message followed by
+    the bytes of the ring slot its arrays are described in, sent from the ring
+    as they lie; the reply is the message a local model sends. A request that
+    gets no reply is reported, not raised: the network may be back for the
+    next one.
     """
 
     reads_ring = False
@@ -185,20 +190,10 @@ class HttpTransport:
 
     def ask(self, wire, written):
         """Send one request with its arrays and wait for the reply."""
-        # No ring is named: every array is in the message, packed from the slot.
-        obs, store = dict(wire["obs"]), written.store
-        del obs["store"]
-        for group in ("images", "state"):
-            described = obs[group]["arrays"]
-            obs[group] = {
-                **obs[group],
-                "arrays": {
-                    name: self.ring.view(store, item)
-                    for name, item in described.items()
-                },
-            }
-        body = pack({**wire, "obs": obs})
-        del obs  # the views of the ring are not kept
+        # No ring is named: the offsets count from the bytes after the message.
+        obs = dict(wire["obs"])
+        payload = self.ring.payload(obs.pop("store"))
+        message = pack({**wire, "obs": obs})
         encoded_ns = sent_ns = answered_ns = time.perf_counter_ns()
         reply = error = None
         try:
@@ -206,8 +201,13 @@ class HttpTransport:
             connection.request(
                 "POST",
                 self.target,
-                body=body,
-                headers={**self.headers, "Content-Type": "application/msgpack"},
+                body=iter((message, payload)),
+                headers={
+                    **self.headers,
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(message) + len(payload)),
+                    MESSAGE_LENGTH: str(len(message)),
+                },
             )
             sent_ns = answered_ns = time.perf_counter_ns()
             response = connection.getresponse()
@@ -222,6 +222,8 @@ class HttpTransport:
         except (OSError, http.client.HTTPException, ValueError) as exc:
             error = f"{type(exc).__name__}: {exc}"
             self._drop()
+        finally:
+            payload.release()  # the ring's bytes are not kept
         return Exchange(
             reply, error, encoded_ns, sent_ns, answered_ns, time.perf_counter_ns()
         )
