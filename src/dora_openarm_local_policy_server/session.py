@@ -136,6 +136,22 @@ def _action_rows(times_ns, values):
 
 
 @dataclass
+class Takeover:
+    """How one chunk is placed in time, as decided when it is requested."""
+
+    origin_ns: int  # the instant the rows' offsets count from
+    # When the chunk is expected to take over the running plan; None when
+    # nothing says so, and for a chunk that starts from rest.
+    expected_ns: int | None = None
+    start_ns: int | None = None  # rows before this are left out (action_skip_ms)
+    plan_end_ns: int | None = None  # the running plan's last row
+    frozen: int = 0  # leading rows that lie before the chunk starts to be executed
+    # The running plan at the chunk's row times, ``(times, {field: rows})``:
+    # what a model with a prior is shown.
+    sampled: tuple | None = None
+
+
+@dataclass
 class RequestContext:
     """One request as sent, with everything needed to interpret its reply."""
 
@@ -146,18 +162,12 @@ class RequestContext:
     restart: bool
     mode: str
     observation_ns: int
-    origin_ns: int
-    expected_ns: int | None
-    plan_end_ns: int | None
+    takeover: Takeover
     # Restart only: when the previous plan ended (0 at the start of an episode).
     rest_ns: int | None
-    frozen: int
     prior: dict | None  # as recorded: chunk_id, frozen, actions
-    prior_chunk_id: str | None
     sent_ns: int
     delay_estimate_ns: float | None
-    start_ns: int | None
-    window_size: int | None
     observation: dict  # as recorded
     received_ns: int | None
 
@@ -208,8 +218,6 @@ class Session:
             else timing.played_at(declared, config.playback_rate)
         )
         self.delay_ns = round(config.observation_delay_ms * 1e6)
-        self.skip_ms = config.action_skip_ms
-        self.window_size = config.action_window_size
         self.record_type = record_type(card)
         self.generation = None
         self.reset_pending = True
@@ -253,7 +261,7 @@ class Session:
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
 
-    def _wait(self, why, metadata, observation, received_ns, **decided):
+    def _wait(self, why, metadata, observation, received_ns, estimate, expected):
         """Ask nothing until the running plan has ended.
 
         The first observation of a wait is recorded with what was decided for it.
@@ -265,7 +273,11 @@ class Session:
         self._unasked = {
             "record": {
                 "observation": observation,
-                "timing": {"observation_received_ns": received_ns, **decided},
+                "timing": {
+                    "observation_received_ns": received_ns,
+                    "delay_estimate_ns": estimate,
+                    "expected_takeover_ns": expected,
+                },
                 "decision": {"no_request_reason": why},
             },
             "record_metadata": _record_metadata(metadata),
@@ -326,114 +338,42 @@ class Session:
 
         sent_ns = self.clock()
         estimate = self.delay.value_ns
-        # ``origin`` is the instant the rows' offsets count from.
-        origin, expected, start_ns, frozen, prior, wire_prior, plan_end, rest_ns = (
-            observation_ns,
-            None,
-            None,
-            0,
-            None,
-            None,
-            None,
-            None,
-        )
         restart = self.rest_ns is not None
         if restart:
             # The arm is at rest. It gets a chunk played from its first row on
             # arrival, from an observation taken after the plan had ended.
             if observation_ns - self.delay_ns <= self.rest_ns:
                 return None
-            rest_ns = self.rest_ns
-            origin -= self.delay_ns
+            takeover = Takeover(origin_ns=observation_ns - self.delay_ns)
             self.observations.clear()
         elif self.stop_and_go:
             return None  # Every chunk is played to its end.
         else:
             # A plan is running: the new chunk goes on from it, or nothing is asked.
-            if self.card.origin_lag:
-                origin = timing.lagged_ns(
-                    [observation_ns, *self.observations], self.card.origin_lag
-                )
-            origin -= self.delay_ns
-            times = None
-            if self.offsets_ns is not None:
-                times = [origin + offset for offset in self.offsets_ns]
-            if self.skip_ms:
-                # A fixed cut of the chunk's head: the rows executed less than this long
-                # after row 0's reference, the observation the model was given. Counted
-                # from the origin, so nothing that moves the origin changes the rows; in
-                # execution time, so a slower playback cuts fewer of them.
-                # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
-                start_ns = origin + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
-            manual = self.config.rtc_manual_frozen_ms
-            if manual is not None:
-                # Told, not estimated: the chunk takes over this long after its origin.
-                expected = origin + round(manual * 1e6)
-            elif self.timed and estimate is not None:
-                # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
-                # The executor starts the plan on its next command after the arrival.
-                expected = timing.next_command_ns(
-                    sent_ns + round(estimate + self.config.takeover_margin_ms * 1e6),
-                    self.period_ns,
-                )
-            decided = {"delay_estimate_ns": estimate, "expected_takeover_ns": expected}
-            if self.card.wants_prior and expected is None:
-                # Nothing says how much of the plan will have been executed.
+            takeover, why = self._follow_plan(observation_ns, sent_ns, estimate)
+            if why is not None:
                 self._wait(
-                    "no delay estimate yet",
+                    why,
                     metadata,
                     observation,
                     received_ns,
-                    **decided,
+                    estimate,
+                    takeover.expected_ns,
                 )
                 return None
-            if self.timed:
-                # A chunk taken over after the plan has ended would start from a pose
-                # the arm left behind. The executor rejects it; do not compute it.
-                plan_end = self.plan.end_ns
-                if expected is not None and expected >= plan_end:
-                    self._wait(
-                        "a new chunk could not arrive before its end",
-                        metadata,
-                        observation,
-                        received_ns,
-                        **decided,
-                    )
-                    return None
-            # The chunk starts to be executed at the later of the two; the rows before
-            # that are what the model is told will have been executed.
-            earliest = max(
-                (value for value in (expected, start_ns) if value is not None),
-                default=None,
-            )
-            if times is not None and earliest is not None:
-                frozen = timing.rows_before(times, earliest)
-            if self.card.wants_prior:
-                sampled = (
-                    None
-                    if frozen >= len(times)
-                    else self.plan.sample(times, self.card.action_fields)
-                )
-                if sampled is None:
-                    self._wait(
-                        "every row of a new chunk would be frozen",
-                        metadata,
-                        observation,
-                        received_ns,
-                        **decided,
-                    )
-                    return None
-                covered, values = sampled
-                wire_prior = {
-                    "dt_ns": [int(when) - observation_ns for when in covered],
-                    "actions": {name: rows.tolist() for name, rows in values.items()},
-                    "frozen": frozen,
-                }
-                prior = {
-                    "chunk_id": self.plan.chunk_id,
-                    "frozen": frozen,
-                    "actions": _action_rows(covered, wire_prior["actions"]),
-                }
+        wire_prior = prior = None
+        if takeover.sampled is not None:
+            covered, values = takeover.sampled
+            wire_prior = {
+                "dt_ns": [int(when) - observation_ns for when in covered],
+                "actions": {name: rows.tolist() for name, rows in values.items()},
+                "frozen": takeover.frozen,
+            }
+            prior = {
+                "chunk_id": self.plan.chunk_id,
+                "frozen": takeover.frozen,
+                "actions": _action_rows(covered, wire_prior["actions"]),
+            }
         self.waited_for = None
 
         meta = {
@@ -472,20 +412,75 @@ class Session:
             restart=restart,
             mode="immediate" if restart else self.mode,
             observation_ns=observation_ns,
-            origin_ns=origin,
-            expected_ns=expected,
-            plan_end_ns=plan_end,
-            rest_ns=rest_ns,
-            frozen=frozen,
+            takeover=takeover,
+            rest_ns=self.rest_ns,
             prior=prior,
-            prior_chunk_id=None if prior is None else prior["chunk_id"],
             sent_ns=sent_ns,
             delay_estimate_ns=estimate,
-            start_ns=start_ns,
-            window_size=self.window_size,
             observation=observation,
             received_ns=received_ns,
         )
+
+    def _follow_plan(self, observation_ns, sent_ns, estimate):
+        """Place a new chunk against the running plan.
+
+        Returns the takeover and, when no chunk could take over in time, why.
+        """
+        origin = observation_ns
+        if self.card.origin_lag:
+            origin = timing.lagged_ns(
+                [observation_ns, *self.observations], self.card.origin_lag
+            )
+        takeover = Takeover(origin_ns=origin - self.delay_ns)
+        config = self.config
+        if config.action_skip_ms:
+            # A fixed cut of the chunk's head: the rows executed less than this long
+            # after row 0's reference, the observation the model was given. Counted
+            # from the origin, so nothing that moves the origin changes the rows; in
+            # execution time, so a slower playback cuts fewer of them.
+            # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
+            takeover.start_ns = (
+                takeover.origin_ns + round(config.action_skip_ms * 1e6) - _SKIP_SLACK_NS
+            )
+        if config.rtc_manual_frozen_ms is not None:
+            # Told, not estimated: the chunk takes over this long after its origin.
+            takeover.expected_ns = takeover.origin_ns + round(
+                config.rtc_manual_frozen_ms * 1e6
+            )
+        elif self.timed and estimate is not None:
+            # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
+            # The executor starts the plan on its next command after the arrival.
+            takeover.expected_ns = timing.next_command_ns(
+                sent_ns + round(estimate + config.takeover_margin_ms * 1e6),
+                self.period_ns,
+            )
+        expected = takeover.expected_ns
+        if self.card.wants_prior and expected is None:
+            # Nothing says how much of the plan will have been executed.
+            return takeover, "no delay estimate yet"
+        if self.timed:
+            # A chunk taken over after the plan has ended would start from a pose
+            # the arm left behind. The executor rejects it; do not compute it.
+            takeover.plan_end_ns = self.plan.end_ns
+            if expected is not None and expected >= takeover.plan_end_ns:
+                return takeover, "a new chunk could not arrive before its end"
+        if self.offsets_ns is None:
+            return takeover, None  # Every reply brings its own times.
+        times = [takeover.origin_ns + offset for offset in self.offsets_ns]
+        # The chunk starts to be executed at the later of the two; the rows before
+        # that are what the model is told will have been executed.
+        earliest = max(
+            (value for value in (expected, takeover.start_ns) if value is not None),
+            default=None,
+        )
+        if earliest is not None:
+            takeover.frozen = timing.rows_before(times, earliest)
+        if self.card.wants_prior:
+            if takeover.frozen < len(times):
+                takeover.sampled = self.plan.sample(times, self.card.action_fields)
+            if takeover.sampled is None:
+                return takeover, "every row of a new chunk would be frozen"
+        return takeover, None
 
     def _policy_now(self, reply, has_actions):
         """Return the observation time the model says it took as "now", or None for this one."""
@@ -526,22 +521,23 @@ class Session:
             if context.metadata.get(key) is not None
         }
         metadata["reset"] = bool(context.restart and discard is None)
+        takeover = context.takeover
         selected, row_times = None, []
         reply_record = {"chunk_id": context.request_id, "policy_now_ns": policy_now}
         if actions is not None:
             rows = len(actions["qpos"])
             offsets = self._row_offsets(reply.get("dt_ns"), rows)
             reply_record["actions"] = _action_rows(
-                [context.origin_ns + offset for offset in offsets], actions
+                [takeover.origin_ns + offset for offset in offsets], actions
             )
         if discard is None:
             chosen = timing.handoff(
                 context.mode,
                 offsets,
-                origin_ns=context.origin_ns,
-                start_ns=context.start_ns,
-                expected_ns=context.expected_ns,
-                window_size=context.window_size,
+                origin_ns=takeover.origin_ns,
+                start_ns=takeover.start_ns,
+                expected_ns=takeover.expected_ns,
+                window_size=self.config.action_window_size,
             )
             row_times = chosen.row_timestamps_ns
             end = chosen.start + len(row_times)
@@ -555,18 +551,19 @@ class Session:
             metadata["action_part_sizes"] = [size for _, size in self.card.action_parts]
             if context.mode == "aligned":
                 # Only rows with a time of their own can be too late for it.
-                deadline = context.plan_end_ns
+                deadline = takeover.plan_end_ns
                 tolerance = self.config.rtc_takeover_tolerance_ms
                 if context.prior is not None and tolerance is not None:
                     # The executor takes over no earlier than the first row's time.
                     deadline = min(
                         deadline,
-                        max(context.expected_ns, row_times[0]) + round(tolerance * 1e6),
+                        max(takeover.expected_ns, row_times[0])
+                        + round(tolerance * 1e6),
                     )
                 if deadline is not None:
                     metadata["takeover_deadline_ns"] = deadline
-            if context.prior_chunk_id is not None:
-                metadata["prior_chunk_id"] = context.prior_chunk_id
+            if context.prior is not None:
+                metadata["prior_chunk_id"] = context.prior["chunk_id"]
         else:
             LOGGER.info("Chunk %s is not executed: %s", context.request_id, discard)
             # Nothing reaches the executor: fall back to the node's own receive time.
@@ -580,7 +577,7 @@ class Session:
                 "sent_ns": context.sent_ns,
                 "received_ns": received_ns,
                 "delay_estimate_ns": context.delay_estimate_ns,
-                "expected_takeover_ns": context.expected_ns,
+                "expected_takeover_ns": takeover.expected_ns,
                 "policy": policy_timing,
             },
             "decision": {"restart": context.restart, "discard_reason": discard},
@@ -608,7 +605,7 @@ class Session:
                 policy_timing["predict_ms"],
                 context.mode,
                 context.restart,
-                context.frozen,
+                takeover.frozen,
             )
         return response
 
