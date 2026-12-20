@@ -36,6 +36,9 @@ from dora_openarm_local_policy_server.transport import open_transport
 
 LOGGER = logging.getLogger(__name__)
 
+# A receipt the next request waits for is warned about when it takes this long.
+RECEIPT_WARNING_SEC = 2.0
+
 START_COMMANDS = {"start"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
 
@@ -89,6 +92,9 @@ class _Shared:
     # The attempt being served: Start's, then that of the observations when the
     # task changes without a Start. Whatever belongs to another one is dropped.
     attempt_id: str | None = None
+    # The attempt the last Start named. It stays while the task changes without
+    # a Start: every chunk tells the executor under which Start it was asked for.
+    start_attempt_id: str | None = None
     # The model parameters Start set for the episode; every request carries them.
     params: dict = field(default_factory=dict)
     latest: _PreparedRequest | None = None  # the newest observation not yet asked about
@@ -176,8 +182,12 @@ def _prepare_request(event, reader, shm_writer, protected_resources=()):
     )
 
 
-def _send_actions(node, outcome):
-    """Publish the chunk for the executor: one row per action, each with its time."""
+def _send_actions(node, outcome, start_attempt_id):
+    """Publish the chunk for the executor: one row per action, each with its time.
+
+    ``start_attempt_id`` names the Start the chunk was asked for under; the
+    executor plays no chunk of an earlier Start.
+    """
     if outcome["actions"] is None:
         return False
     node.send_output(
@@ -195,7 +205,7 @@ def _send_actions(node, outcome):
             ],
             names=["timestamp_ns", "action"],
         ),
-        dict(outcome["metadata"]),
+        {**outcome["metadata"], "start_attempt_id": start_attempt_id},
     )
     return True
 
@@ -322,6 +332,7 @@ def _main_dora(transport, *, config, shm_writer):
                                 )
                             params = _start_params(event["metadata"])
                             shared.active = True
+                            shared.start_attempt_id = attempt
                             # Every episode begins by telling the observer what
                             # its model reads; it sends nothing until it knows.
                             _send_observer_config(node, reading.card, attempt)
@@ -416,17 +427,48 @@ def _main_dora(transport, *, config, shm_writer):
         reader.join()
 
 
+class _OwedReceipt:
+    """Warn, once per chunk, when the receipt the next request waits for does not come.
+
+    Nothing is asked of the model meanwhile, so the arm stays where it is until
+    the receipt, a Stop or a Start; the wait itself is never given up.
+    """
+
+    def __init__(self):
+        """Start with no receipt owed."""
+        self.chunk_id, self.since, self.warned = None, 0.0, False
+
+    def check(self, chunk_id):
+        """Look at the chunk the executor has not answered yet (None: none)."""
+        if chunk_id != self.chunk_id:
+            self.chunk_id, self.since, self.warned = chunk_id, time.monotonic(), False
+        elif (
+            chunk_id is not None
+            and not self.warned
+            and time.monotonic() - self.since >= RECEIPT_WARNING_SEC
+        ):
+            self.warned = True
+            LOGGER.warning(
+                "No receipt from the executor for chunk %s after %.1f s; "
+                "no request is sent until it comes or the episode is stopped",
+                chunk_id,
+                time.monotonic() - self.since,
+            )
+
+
 def _run_requests(node, transport, cond, shared, stopped, session):
     """Ask the model about the newest observation, at most ``infer_hz`` times a second."""
     last_request_sent_ns = None
     last_submit = None
     last_submit_attempt = None
     unanswered = 0  # requests in a row that got no reply
+    owed = _OwedReceipt()
     submit_interval = 1.0 / session.config.infer_hz
     while True:
         wait_start_ns = time.perf_counter_ns()
         with cond:
             while not stopped.is_set():
+                owed.check(shared.unanswered_chunk)
                 delay = 0.0
                 if last_submit is not None and shared.attempt_id == last_submit_attempt:
                     delay = last_submit + submit_interval - time.monotonic()
@@ -518,7 +560,7 @@ def _run_requests(node, transport, cond, shared, stopped, session):
                         session.gated or context.restart
                     ):
                         shared.unanswered_chunk = context.request_id
-                    if _send_actions(node, outcome):
+                    if _send_actions(node, outcome, shared.start_attempt_id):
                         session.sent(outcome)
                     _send_record(node, outcome, session.record_type)
         loop_done_ns = time.perf_counter_ns()

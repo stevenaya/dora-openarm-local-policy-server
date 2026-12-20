@@ -367,6 +367,7 @@ chunk as a whole:
 | Metadata | Meaning |
 | --- | --- |
 | `chunk_id` | the request id |
+| `start_attempt_id` | the attempt the last Start named. It stays the same when the task changes without a Start, while `episode_attempt_id` follows the observations; the executor plays only chunks of its own last Start |
 | `action_parts`, `action_part_sizes` | the card's `action.parts`: the names and sizes the executor splits every field by |
 | `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
 | `reset` | `true`: the chunk was not computed from the running plan (a restart) |

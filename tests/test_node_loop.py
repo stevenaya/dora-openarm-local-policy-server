@@ -172,6 +172,7 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         "chunk_id",
         "reset",
         "episode_attempt_id",
+        "start_attempt_id",
         "action_parts",
         "action_part_sizes",
     }
@@ -347,12 +348,57 @@ def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
         (request["obs"]["t_ns"], request["meta"]["attempt"], request["reset"])
         for request in model.requests
     ] == [(T0 + 10, "a", True), (T0 + 20, "b", True)]
-    # Each chunk goes to the executor under its own attempt.
+    # Each chunk goes to the executor under its own attempt, and names the
+    # Start it was asked for under: the executor plays no other Start's chunk.
     assert [
-        metadata["episode_attempt_id"]
+        (metadata["episode_attempt_id"], metadata["start_attempt_id"])
         for name, _, metadata in node.outputs
         if name == "actions"
-    ] == ["a", "b"]
+    ] == [("a", "a"), ("b", "a")]
+
+
+class NoReceiptNode(Node):
+    """After the first chunk, go on observing; the executor never answers it."""
+
+    def send_output(self, name, values, metadata):
+        """Record the output; observations follow the first chunk, then the end."""
+        self.outputs.append((name, values, metadata))
+        if name == "status":
+            super().send_output(name, values, metadata)
+            self.outputs.pop()
+        elif name == "record":
+            for index, delay in enumerate((0.05, 0.2, 0.3), start=1):
+                event = {
+                    "type": "INPUT",
+                    "id": "observation",
+                    "value": make_observation(T0 + index, observation_id=index + 1),
+                    "metadata": make_metadata(T0 + index),
+                }
+                threading.Timer(delay, self.events.put, [event]).start()
+            threading.Timer(0.4, self.events.put, [{"type": "STOP"}]).start()
+
+
+def test_a_receipt_that_does_not_come_is_warned_about_once(
+    monkeypatch, tmp_path, caplog
+):
+    """The arm's first chunk is waited for; whoever watches is told why nothing is asked."""
+    monkeypatch.setattr(bridge, "RECEIPT_WARNING_SEC", 0.1)
+    model = FakeModel(horizon=3)
+    node, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=NoReceiptNode(),
+        infer_hz=1000,
+    )
+    assert error is None and len(model.requests) == 1  # nothing more was asked
+    (chunk_id,) = [m["chunk_id"] for name, _, m in node.outputs if name == "actions"]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "No receipt from the executor" in record.getMessage()
+    ]
+    assert len(warnings) == 1 and chunk_id in warnings[0]
 
 
 def start_with_params(monkeypatch, tmp_path, policy_params):
