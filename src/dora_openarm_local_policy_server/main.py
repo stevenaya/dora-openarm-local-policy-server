@@ -210,8 +210,8 @@ def _send_record(node, outcome, record_type):
     )
 
 
-def _send_observer_config(node, card):
-    """Tell the observer what the model reads: the cameras and both histories."""
+def _send_observer_config(node, card, attempt_id):
+    """Tell the observer what the model reads in this attempt: the cameras and both histories."""
     node.send_output(
         "observer_config",
         pa.array(
@@ -224,7 +224,7 @@ def _send_observer_config(node, card):
             ],
             type=OBSERVER_CONFIG_TYPE,
         ),
-        {"timestamp": time.time_ns()},
+        {"timestamp": time.time_ns(), "episode_attempt_id": attempt_id},
     )
 
 
@@ -350,8 +350,8 @@ def _main_dora(sock, *, config, shm_writer):
                             params = _start_params(event["metadata"])
                             shared.active = True
                             # Every episode begins by telling the observer what
-                            # its model reads; it sends nothing before the first.
-                            _send_observer_config(node, reading.card)
+                            # its model reads; it sends nothing until it knows.
+                            _send_observer_config(node, reading.card, attempt)
                         elif command in STOP_COMMANDS:
                             shared.active = False
                         else:

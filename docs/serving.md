@@ -106,8 +106,10 @@ the model answers. `origin_lag` is described under [Takeover](#takeover).
 
 The observer sends nothing until it has the node's `observer_config`: one Arrow
 row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns}`
-taken from the card. The node publishes it at every Start, so each episode's
-observations are what that episode's model reads. Each observation is then one row with two tables,
+taken from the card. The node publishes it at every Start, with that Start's `episode_attempt_id`
+in the metadata; the observer sends observations only while the config it holds
+is the one for its last Start, so each episode's observations are what that
+episode's model reads. Each observation is then one row with two tables,
 `images` (`timestamp_ns`, one fixed-shape tensor column per camera,
 `source_timestamp_ns`) and `states` (`timestamp_ns`, `state` with the arm's
 fields, `source_timestamp_ns`), each with its own history. The node copies every

@@ -123,7 +123,9 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         < names.index("observer_config")
         < names.index("actions")
     )
-    _, config, _ = node.outputs[names.index("observer_config")]
+    _, config, metadata = node.outputs[names.index("observer_config")]
+    # Named for the attempt: the observer waits for the one of its own Start.
+    assert metadata["episode_attempt_id"] == "attempt"
     assert config.type == bridge.OBSERVER_CONFIG_TYPE and config.to_pylist() == [
         {
             "cameras": [],
