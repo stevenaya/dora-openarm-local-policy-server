@@ -45,10 +45,10 @@ def observation(**how):
 
 
 def read(written, arrays, name):
-    """Read one array back the way a model does: from the store and array list alone."""
+    """Read one array back the way a model does: from the store and its description alone."""
     reader = FakeModel()
     try:
-        return reader._array(written.store, arrays, name)
+        return reader._array(written.store, arrays[name])
     finally:
         reader.close()
 
@@ -75,15 +75,12 @@ def test_images_and_asked_state_fields_are_described_and_live_slots_protected(tm
             first.store["sequence"] + 2,
         )
         assert first.prompt == "pick up the cup" and first.observation_id == 7
-        assert [item["name"] for item in first.images] == [
-            "camera_ceiling",
-            "camera_wrist_right",
-        ]
+        assert list(first.images) == ["camera_ceiling", "camera_wrist_right"]
         # Only the state field the model reads, although the observation has more.
-        assert [item["name"] for item in first.state] == ["qpos"]
+        assert list(first.state) == ["qpos"]
         assert all(
-            set(item) == {"name", "dtype", "shape", "offset"}
-            for item in first.images + first.state
+            set(item) == {"dtype", "shape", "offset"}
+            for item in [*first.images.values(), *first.state.values()]
         )
         camera = read(first, first.images, "camera_wrist_right")
         assert camera.dtype == np.uint8
@@ -114,7 +111,7 @@ def test_several_state_fields_each_add_their_own_bytes(tmp_path):
     try:
         small = one.write(observation(), ("qpos",))
         written = two.write(observation(), ("qvel", "qpos"))
-        assert [item["name"] for item in written.state] == ["qvel", "qpos"]
+        assert list(written.state) == ["qvel", "qpos"]
         # Arrays start on 64-byte boundaries; three rows of 16 float32 are 192 bytes.
         assert written.bytes_written - small.bytes_written == 192
         np.testing.assert_array_equal(

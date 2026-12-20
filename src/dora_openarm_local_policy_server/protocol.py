@@ -1,13 +1,15 @@
-"""Wire messages between the policy node and a model: protocol 4.
+"""Wire messages between the policy node and a model: protocol 5.
 
 Transport is unchanged: one long-lived Unix socket, one JSON object per line,
 one request in flight; image and state arrays live in the shared-memory ring.
 """
 
 import math
+
+import numpy as np
 from dataclasses import dataclass, field
 
-PROTOCOL = 4
+PROTOCOL = 5
 # What the runtime measures for every model alike, in milliseconds.
 TIMING_KEYS = ("input_read_ms", "predict_ms", "total_ms")
 
@@ -215,7 +217,7 @@ def build_request(
     ``images`` and ``state`` are ``{"dt_ns": [...], "arrays": [...]}``: the
     time of every row relative to the observation, and where each named array
     lies in the ring slot ``store`` points at. ``prior`` is
-    ``{"dt_ns", "actions": {field: rows}, "frozen"}``, inline.
+    ``{"dt_ns", "actions": {field: float32 rows}, "frozen"}``, in the message.
     """
     request = {
         "id": request_id,
@@ -261,18 +263,19 @@ def reply_actions(reply, card):
         raise ValueError(
             f"Reply actions must have the fields {list(card.action_fields)} of the model card"
         )
-    rows = len(actions["qpos"])
+    shape = (len(actions["qpos"]), card.action_width)
     for name, value in actions.items():
         if (
-            not isinstance(value, list)
-            or not value
-            or len(value) != rows
-            or any(len(row) != card.action_width for row in value)
+            not isinstance(value, np.ndarray)
+            or value.dtype != np.float32
+            or value.shape != shape
+            or not len(value)
         ):
             raise ValueError(
-                f"Reply actions.{name} must be {rows} rows of {card.action_width} values"
+                f"Reply actions.{name} must be float32, {shape[0]} rows of {shape[1]} values"
             )
-    return {name: actions[name] for name in card.action_fields}
+    # Plain rows from here on: they are sliced, recorded and sent on as lists.
+    return {name: actions[name].tolist() for name in card.action_fields}
 
 
 def reply_timing(reply):

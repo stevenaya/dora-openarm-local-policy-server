@@ -1,10 +1,11 @@
-"""The node's loop against a model reached by HTTP: the arrays travel with the request."""
+"""The node's loop against a model reached by HTTP: the arrays travel in the request."""
 
 import http.server
-import json
 import logging
 import threading
 import time
+
+import numpy as np
 
 from conftest import make_metadata, make_observation
 from dora_openarm_local_policy_server import main as bridge
@@ -12,6 +13,7 @@ from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel
 from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
 from dora_openarm_local_policy_server.transport import TOKEN_ENV_VAR, open_transport
+from dora_openarm_local_policy_server.wire import pack, unpack
 from test_node_loop import T0, Node, statuses
 
 
@@ -35,12 +37,12 @@ class Service(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """GET: the handshake. POST: a request line, a newline and the arrays."""
+    """GET: the handshake. POST: one request with its arrays in it."""
 
     protocol_version = "HTTP/1.1"
 
     def _send(self, status, reply):
-        body = json.dumps(reply).encode()
+        body = pack(reply)
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -67,8 +69,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(self.server.lost_for)
             self.close_connection = True
             return
-        line, _, payload = body.partition(b"\n")
-        self._send(200, self.server.model.infer(json.loads(line), payload))
+        self._send(200, self.server.model.infer(unpack(body)))
 
     def log_message(self, *args):  # noqa: D102
         pass
@@ -95,8 +96,8 @@ def run(monkeypatch, tmp_path, service, node=None, environ=None, **settings):
     return node, error
 
 
-def test_the_arrays_travel_with_the_request(monkeypatch, tmp_path):
-    """The model reads the state from the bytes after the request line, not from a ring."""
+def test_the_arrays_travel_in_the_request(monkeypatch, tmp_path):
+    """The model is sent the state itself, not where it lies in a ring."""
     model = FakeModel(horizon=3, state_history_dt_ns=(-50_000_000, 0))
     node, error = run(
         monkeypatch,
@@ -109,11 +110,10 @@ def test_the_arrays_travel_with_the_request(monkeypatch, tmp_path):
         "ready",
     ]
     (request,) = model.requests
-    # No ring is named: 2 rows of 16 float32 follow the line.
-    assert request["obs"]["store"] == {"payload_size": 128}
-    assert request["obs"]["state"]["arrays"] == [
-        {"name": "qpos", "dtype": "<f4", "shape": [2, 16], "offset": 0}
-    ]
+    # No ring is named: the two rows the observer sent are in the message.
+    assert "store" not in request["obs"]
+    (qpos,) = request["obs"]["state"]["arrays"].values()
+    assert qpos.dtype == np.float32 and qpos.tolist() == [[0.25] * 16, [1.25] * 16]
     (actions,) = [values for name, values, _ in node.outputs if name == "actions"]
     # The stand-in model holds the newest pose it was sent: row 1 of the state.
     assert actions.field("action").field("qpos")[0].as_py() == [1.25] * 16

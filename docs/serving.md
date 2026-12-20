@@ -8,7 +8,7 @@ request. The model only predicts: it returns its full chunk of actions.
 | File | Role |
 | --- | --- |
 | `config.py` | settings, read once from the `POLICY_NODE` JSON variable |
-| `protocol.py` | handshake, model card, request and reply layout (protocol 4) |
+| `protocol.py` | handshake, model card, request and reply layout (protocol 5) |
 | `timing.py` | delay estimate, the executor's running plan, row times |
 | `session.py` | reset, restart, takeover, prior and window decisions; the record |
 | `execution.py` | executor receipts and the gate that waits for them |
@@ -48,19 +48,40 @@ is sent as it is (empty when the observation has none).
 
 ## Connection and handshake
 
-The model is named by `socket` or by `url`. Requests, replies and the handshake
-are the same JSON either way; what differs is where the arrays are and what
-happens when no reply comes.
+The model is named by `socket` or by `url`. The messages are the same either
+way; what differs is where the observation's arrays are and what happens when
+no reply comes.
 
-**`socket`**: one long-lived Unix socket, one JSON object per line, one request
-in flight. The connection is the session: a disconnect resets the model, there
-is no reconnect or replay. Images and state stay in the shared-memory ring, and
-the model reads them there.
+### Encoding
+
+Every message is one [msgpack](https://msgpack.org) value: a map of strings,
+integers, floats, booleans, nulls, lists and maps, so each field has one type
+(the examples below are written as JSON only to be readable). An array is a
+map with exactly three keys:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `dtype` | string | `"<f4"` (float32) or `"|u1"` (uint8) |
+| `shape` | list of integers | rows first |
+| `data` | binary | the values, row-major, `prod(shape) * itemsize` bytes |
+
+Actions, in a reply and in a `prior`, are always such arrays: float32
+`[rows, width]`. The observation's images and state are such arrays when they
+travel in the message (`url`). When they stay in shared memory (`socket`), each
+is described by `{dtype, shape, offset}` instead, and `obs.store` names the ring
+slot the offsets count from.
+
+### The two ways
+
+**`socket`**: one long-lived Unix socket, messages one after another (msgpack
+values delimit themselves), one request in flight. The connection is the
+session: a disconnect resets the model, there is no reconnect or replay. Images
+and state stay in the shared-memory ring, and the model reads them there.
 
 **`url`**: one HTTP(S) connection, kept open and reopened when it breaks. `GET`
-answers the handshake; a `POST` carries the request line, a newline and then
-the bytes of the observation's ring slot (see [Request](#request)). The reply
-body is the reply JSON. The node sends the token in the environment variable
+answers the handshake; a `POST` carries one request with the observation's
+arrays in it, and the reply body is the reply message (`application/msgpack`
+both ways). The node sends the token in the environment variable
 `OPENARM_POLICY_TOKEN`, when set, as `Authorization: Bearer …`; it is not a
 setting, so it is in no experiment file. `https` certificates are checked
 against the system's. Images are sent as they are, uncompressed. One service
@@ -69,11 +90,12 @@ answers one robot.
 Over the socket the node sends `{"ping": true}`, over HTTP a `GET`, and waits for
 
 ```json
-{"ready": true, "protocol": 4, "card": {...}, "zero_copy_input": false,
+{"ready": true, "protocol": 5, "card": {...}, "zero_copy_input": false,
  "shm_slot_count": 3, "released": []}
 ```
 
-Any other protocol number, a missing card, or `ready` other than true stops the
+A model of protocol 4 or earlier speaks lines of JSON and cannot be read at
+all. Any other protocol number, a missing card, or `ready` other than true stops the
 node with an error status. Over HTTP the node keeps asking while the service is
 unreachable or answers 503, until `start_timeout_sec`; any other refusal (a
 wrong token, for one) stops it at once. Once ready, the node publishes the `ready` status
@@ -83,7 +105,7 @@ records the run. The node itself writes no file.
 ### Model card
 
 ```json
-{"protocol": 4, "name": "…", "version": null, "checkpoint": null,
+{"protocol": 5, "name": "…", "version": null, "checkpoint": null,
  "observation": {
    "images": {"cameras": ["camera_ceiling"], "history_dt_ns": [-100000000, 0], "size": [224, 224]},
    "state": {"fields": ["qpos"], "history_dt_ns": [0],
@@ -140,12 +162,12 @@ camera sent and the state fields the card lists into one ring slot.
 {"id": "…", "reset": false, "restart": false,
  "obs": {"prompt": "…", "t_ns": 1700000000000000000,
          "images": {"dt_ns": [-100000000, 0],
-                    "arrays": [{"name": "camera_ceiling", "dtype": "|u1", "shape": [2, 224, 224, 3], "offset": 0}]},
+                    "arrays": {"camera_ceiling": {"dtype": "|u1", "shape": [2, 224, 224, 3], "offset": 0}}},
          "state": {"dt_ns": [0],
-                   "arrays": [{"name": "qpos", "dtype": "<f4", "shape": [1, 16], "offset": 301056}]},
+                   "arrays": {"qpos": {"dtype": "<f4", "shape": [1, 16], "offset": 301056}}},
          "store": {"path": "…", "ring_size": 0, "slot_count": 3, "slot_size": 0,
                    "slot": 0, "sequence": 1, "payload_size": 0}},
- "prior": {"dt_ns": [0, 33333333], "actions": {"qpos": [[…], […]]}, "frozen": 3},
+ "prior": {"dt_ns": [0, 33333333], "actions": {"qpos": {"dtype": "<f4", "shape": [2, 16], "data": "…"}}, "frozen": 3},
  "meta": {"episode": 3, "attempt": "…"}}
 ```
 
@@ -169,20 +191,20 @@ camera sent and the state fields the card lists into one ring slot.
   declare or an invalid value is an error reply.
 - `meta` is for logs — a model must not depend on it.
 - `obs.store` names the ring slot the arrays lie in, and every array's `offset`
-  counts from the start of that slot. Over HTTP the slot's bytes follow the
-  request line in the same body and `store` is only `{"payload_size": N}`: the
-  `N` bytes after the newline, with the same offsets.
+  counts from the start of that slot. Over HTTP there is no `store`: each entry
+  of `arrays` is the array itself, `{dtype, shape, data}`.
 
 ## Reply
 
 ```json
-{"id": "…", "actions": {"qpos": [[…]]}, "dt_ns": [0, 33333333],
+{"id": "…", "actions": {"qpos": {"dtype": "<f4", "shape": [2, 16], "data": "…"}}, "dt_ns": [0, 33333333],
  "policy_now_ns": 1700000000000000000, "released": [1],
  "debug": {"timing": {"input_read_ms": 0.4, "predict_ms": 31.0, "total_ms": 31.9},
            "log": {}}}
 ```
 
-- `actions`: every field of the card, the same number of rows each; null when
+- `actions`: every field of the card as a float32 array, the same number of
+  rows each and the card's width; null when
   the model has nothing to execute this time.
 - `dt_ns` is optional: one integer per row, strictly increasing, in nanoseconds
   after the observation. It is for a model that predicts its row times; when
@@ -369,8 +391,11 @@ switches modes.
 Every observation is first copied into a ring slot, whichever way it is then
 sent; over HTTP the slot is the buffer the request body is sent from, and it is
 free again once the request is over. The transport log line shows both steps:
-`prepare_input` is the copy into the ring, `write_flush` the sending (with the
-arrays, over HTTP), `response_wait` the wait for the reply.
+`prepare_input` is the copy into the ring, `json_request` the encoding of the
+message (over HTTP that packs the arrays into it), `write_flush` the sending,
+`response_wait` the wait for the reply and `json_response` its decoding. The
+two `json_` names are from when the messages were JSON; the analysis scripts
+read them.
 
 The slot count comes from the handshake. Pending, in-flight and model-retained
 slots are protected; a slot is reused only after its sequence was listed in

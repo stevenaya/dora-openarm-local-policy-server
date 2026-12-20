@@ -1,4 +1,4 @@
-"""The node's socket loop against the stand-in model, without a Dora dataflow."""
+"""The node's request loop against the stand-in model on a socket, without a Dora dataflow."""
 
 import json
 import queue
@@ -14,6 +14,7 @@ from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel, serve_connection
 from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
 from dora_openarm_local_policy_server.transport import SocketTransport
+from dora_openarm_local_policy_server.wire import Channel
 
 T0 = 1_700_000_000_000_000_000
 
@@ -71,8 +72,8 @@ def run(monkeypatch, tmp_path, handler, node=None, **settings):
 
     def serve():
         connection, _ = server.accept()
-        with connection, connection.makefile("rw", encoding="utf-8") as io:
-            handler(io)
+        with connection:
+            handler(Channel(connection))
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -148,10 +149,10 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         "sequence",
         "payload_size",
     }
-    assert request["obs"]["images"] == {"dt_ns": [0], "arrays": []}
+    assert request["obs"]["images"] == {"dt_ns": [0], "arrays": {}}
     assert request["obs"]["state"] == {
         "dt_ns": [-50_000_000, 0],
-        "arrays": [{"name": "qpos", "dtype": "<f4", "shape": [2, 16], "offset": 0}],
+        "arrays": {"qpos": {"dtype": "<f4", "shape": [2, 16], "offset": 0}},
     }
     name, values, metadata = next(
         output for output in node.outputs if output[0] == "actions"
@@ -196,16 +197,15 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
 
 
 def test_old_protocol_is_refused(monkeypatch, tmp_path):
-    """Refuse a model that does not announce protocol 4."""
+    """Refuse a model that does not announce protocol 5."""
 
     def old_model(io):
-        io.readline()
-        io.write(json.dumps({"ready": True, "protocol": 3, "shm_slot_count": 3}) + "\n")
-        io.flush()
-        io.readline()
+        io.receive()
+        io.send({"ready": True, "protocol": 4, "shm_slot_count": 3})
+        io.receive()
 
     node, error = run(monkeypatch, tmp_path, old_model)
-    assert "requires 4" in str(error)
+    assert "requires 5" in str(error)
     assert statuses(node)[-1][0] == "error" and "protocol" in statuses(node)[-1][1]
     assert "observer_config" not in [name for name, _, _ in node.outputs]
 
@@ -214,15 +214,11 @@ def test_model_error_text_reaches_the_status(monkeypatch, tmp_path):
     """Stop on an error reply and show the model's own text."""
 
     def failing(io):
-        io.readline()
-        io.write(json.dumps(FakeModel().handshake()) + "\n")
-        io.flush()
-        io.readline()
-        io.write(
-            json.dumps({"error": "engine exploded", "released": []}) + "\n"
-        )  # no id
-        io.flush()
-        io.readline()
+        io.receive()
+        io.send(FakeModel().handshake())
+        io.receive()
+        io.send({"error": "engine exploded", "released": []})  # no id
+        io.receive()
 
     node, error = run(monkeypatch, tmp_path, failing)
     assert str(error) == "engine exploded" and statuses(node)[-1] == (

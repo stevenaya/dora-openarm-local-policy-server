@@ -169,7 +169,7 @@ def model_reply(request_id, rows=None, *, width=16, fields=("qpos",), **extra):
         "id": request_id,
         "actions": None
         if rows is None
-        else {name: [[0.0] * width for _ in range(rows)] for name in fields},
+        else {name: np.zeros((rows, width), np.float32) for name in fields},
         "released": [],
         "debug": {
             "timing": {"input_read_ms": 0.1, "predict_ms": 2.0, "total_ms": 2.5},

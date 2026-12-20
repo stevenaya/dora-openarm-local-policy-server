@@ -7,8 +7,9 @@ to the executor, and what the model is shown of the trajectory being executed.
 The model only predicts.
 
 - For a model on this machine (`socket`) observations travel through a
-  shared-memory ring and JSON carries their description; for a model on another
-  machine (`url`) the same bytes follow the JSON in an HTTP request.
+  shared-memory ring and the message carries their description; for a model on
+  another machine (`url`) they are in the message, sent by HTTP. Messages are
+  msgpack.
 - Settings come from the experiment file's `policy_node` section, passed whole
   as JSON in `POLICY_NODE`.
 - The node neither blends nor filters commands; that remains in the executor.
@@ -17,7 +18,7 @@ The model only predicts.
 - The node writes no file. Each request is published on `record` for the recorder,
   and the model card travels with the `ready` status.
 
-See [serving](docs/serving.md) for the settings, the message layout (protocol 4),
+See [serving](docs/serving.md) for the settings, the message layout (protocol 5),
 takeover timing and the executor contract.
 
 ## Running without a real model
@@ -26,7 +27,7 @@ takeover timing and the executor contract.
 strictly and answers with a hold-still trajectory:
 
 ```bash
-python src/dora_openarm_local_policy_server/fake_model.py --socket-path /dev/shm/fake.socket --prior
+python -m dora_openarm_local_policy_server.fake_model --socket-path /dev/shm/fake.socket --prior
 ```
 
 ## Stop-and-go

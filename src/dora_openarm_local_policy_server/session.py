@@ -13,6 +13,7 @@ import math
 import time
 import uuid
 
+import numpy as np
 import pyarrow as pa
 
 from . import protocol, timing
@@ -368,13 +369,22 @@ class Session:
             covered, values = takeover.sampled
             wire_prior = {
                 "dt_ns": [int(when) - observation_ns for when in covered],
-                "actions": {name: rows.tolist() for name, rows in values.items()},
+                "actions": {
+                    name: np.ascontiguousarray(rows, dtype=np.float32)
+                    for name, rows in values.items()
+                },
                 "frozen": takeover.frozen,
             }
             prior = {
                 "chunk_id": self.plan.chunk_id,
                 "frozen": takeover.frozen,
-                "actions": _action_rows(covered, wire_prior["actions"]),
+                "actions": _action_rows(
+                    covered,
+                    {
+                        name: rows.tolist()
+                        for name, rows in wire_prior["actions"].items()
+                    },
+                ),
             }
         self.wait_reason = None
 
@@ -673,4 +683,11 @@ def _text(value):
     """JSON text for a free-form value; None stays None."""
     if value is None or isinstance(value, str):
         return value
-    return json.dumps(value, separators=(",", ":"))
+    return json.dumps(value, separators=(",", ":"), default=_plain)
+
+
+def _plain(value):
+    """Turn an array in a model's log into plain rows."""
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"Not a value a log can hold: {type(value).__name__}")

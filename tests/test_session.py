@@ -7,7 +7,7 @@ import pytest
 import pyarrow as pa
 
 from conftest import MS, make_metadata, make_observation, model_reply, receipt_for
-from dora_openarm_local_policy_server import protocol
+from dora_openarm_local_policy_server import protocol, wire
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel
 from dora_openarm_local_policy_server.session import Session
@@ -43,7 +43,9 @@ class Rig:
     def step(self, observation_ns, *, latency_ns=50 * MS, send=True, **how):
         """Send one observation through prepare, the model and complete."""
         context = self.prepare(observation_ns, **how)
-        reply = json.loads(json.dumps(self.model.infer(context.wire)))
+        # Both ways through the encoding, as on the socket.
+        request = wire.unpack(wire.pack(context.wire))
+        reply = wire.unpack(wire.pack(self.model.infer(request)))
         action = self.session.complete(context, reply, self.now + latency_ns)
         if send:
             self.session.sent(action)
@@ -87,13 +89,13 @@ def test_first_chunk_restarts_and_plays_on_arrival(ring):
     """Send no prior on the first chunk and play it from row 0 on arrival."""
     rig = Rig(ring)
     context, action = rig.step(T0 - 20 * MS)
-    wire = context.wire
-    assert wire["reset"] is True and wire["restart"] is True
-    assert set(wire) == {"id", "reset", "restart", "obs", "meta"}
-    assert wire["meta"] == {"episode": 3, "attempt": "attempt"}
-    assert wire["obs"]["t_ns"] == T0 - 20 * MS and wire["obs"]["prompt"] == "task"
-    assert wire["obs"]["images"] == {"dt_ns": [0], "arrays": []}
-    assert wire["obs"]["state"]["dt_ns"] == [0]
+    sent = context.wire
+    assert sent["reset"] is True and sent["restart"] is True
+    assert set(sent) == {"id", "reset", "restart", "obs", "meta"}
+    assert sent["meta"] == {"episode": 3, "attempt": "attempt"}
+    assert sent["obs"]["t_ns"] == T0 - 20 * MS and sent["obs"]["prompt"] == "task"
+    assert sent["obs"]["images"] == {"dt_ns": [0], "arrays": {}}
+    assert sent["obs"]["state"]["dt_ns"] == [0]
     metadata = action["metadata"]
     assert metadata["reset"] is True and metadata["chunk_id"] == context.request_id
     assert action["timestamps_ns"][:3] == [0, STEP, 2 * STEP]
@@ -232,7 +234,7 @@ def test_every_action_field_goes_to_the_model_and_to_the_executor(ring):
     assert len(action["actions"]["torque"]) == len(action["actions"]["qpos"]) == 48
     recorded = action["record"]["prior"]["actions"][0]
     assert recorded["timestamp_ns"] == T0 + 180 * MS
-    assert recorded["action"]["torque"] == prior["torque"][0]
+    assert recorded["action"]["torque"] == prior["torque"][0].tolist()
 
 
 @pytest.mark.parametrize("prior", [True, False])

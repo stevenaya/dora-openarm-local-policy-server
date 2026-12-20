@@ -1,7 +1,6 @@
 """Application-owned shared-memory transport for policy observations."""
 
 from dataclasses import dataclass
-import contextlib
 import mmap
 import os
 import tempfile
@@ -23,8 +22,8 @@ class ShmWriteResult:
     """One observation copied into a ring slot, described for the wire."""
 
     store: dict  # where the bytes are: the ring file and this observation's slot
-    images: list  # one entry per camera: name, dtype, shape, offset within the slot
-    state: list  # the same for every state field the model reads
+    images: dict  # {camera: {dtype, shape, offset within the slot}}
+    state: dict  # the same for every state field the model reads
     image_timestamps_ns: list  # snapshot time of every image row
     state_timestamps_ns: list  # snapshot time of every state row
     # Per-row source times, {camera: [ns, ...]} and {arm: [ns, ...]}.
@@ -188,7 +187,6 @@ class SharedMemoryRingWriter:
         for name, array in arrays.items():
             offset = _align(payload_size)
             layout[name] = {
-                "name": name,
                 "dtype": array.dtype.str,
                 "shape": list(array.shape),
                 "offset": offset,
@@ -228,8 +226,8 @@ class SharedMemoryRingWriter:
         }
         return ShmWriteResult(
             store=store,
-            images=[layout[name] for name in cameras],
-            state=[layout[name] for name in state],
+            images={name: layout[name] for name in cameras},
+            state={name: layout[name] for name in state},
             image_timestamps_ns=images.field("timestamp_ns").to_pylist(),
             state_timestamps_ns=states.field("timestamp_ns").to_pylist(),
             image_source_timestamps=_source_times(images),
@@ -240,15 +238,14 @@ class SharedMemoryRingWriter:
             bytes_written=payload_size,
         )
 
-    @contextlib.contextmanager
-    def slot_bytes(self, store):
-        """Lend the bytes of one written observation, in place, to send them on."""
-        base = store["slot"] * self.slot_size
-        with (
-            memoryview(self.mapping) as ring,
-            ring[base : base + store["payload_size"]] as view,
-        ):
-            yield view
+    def view(self, store, item):
+        """Return one written array in place; the ring cannot be closed while it lives."""
+        return np.ndarray(
+            item["shape"],
+            item["dtype"],
+            self.mapping,
+            offset=store["slot"] * self.slot_size + item["offset"],
+        )
 
     def close(self):
         """Close and unlink the application-owned ring."""

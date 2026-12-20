@@ -1,4 +1,4 @@
-"""A stand-in model that speaks protocol 4 and holds (or drifts from) the current pose.
+"""A stand-in model that speaks protocol 5 and holds (or drifts from) the current pose.
 
 It lets the policy node and everything downstream of it run without a real
 model, and it checks every request strictly so a malformed one fails loudly.
@@ -9,7 +9,6 @@ Standalone on purpose (standard library and numpy only)::
 
 import argparse
 import contextlib
-import json
 import mmap
 import os
 import socket
@@ -17,7 +16,9 @@ import time
 
 import numpy as np
 
-PROTOCOL = 4
+from dora_openarm_local_policy_server.wire import Channel, arrays
+
+PROTOCOL = 5
 _REQUEST_KEYS = {"id", "reset", "restart", "obs", "prior", "params", "meta"}
 _REQUEST_REQUIRED = {"id", "reset", "restart", "obs"}
 _OBS_KEYS = {"prompt", "t_ns", "images", "state", "store"}
@@ -30,7 +31,7 @@ _STORE_KEYS = {
     "sequence",
     "payload_size",
 }
-_ARRAY_KEYS = {"name", "dtype", "shape", "offset"}
+_ARRAY_KEYS = {"dtype", "shape", "offset"}
 _PARTS = [{"name": "right", "size": 8}, {"name": "left", "size": 8}]
 
 
@@ -123,19 +124,12 @@ class FakeModel:
             "released": [],
         }
 
-    def _array(self, store, arrays, name, payload=None):
-        item = next((item for item in arrays if item["name"] == name), None)
-        if item is None:
-            raise ValueError(f"obs.state.arrays has no {name!r}")
+    def _array(self, store, item):
+        """Read one array the request left in the ring."""
         dtype, shape = np.dtype(item["dtype"]), tuple(item["shape"])
         nbytes = int(np.prod(shape)) * dtype.itemsize
         if not 0 <= item["offset"] <= store["payload_size"] - nbytes:
-            raise ValueError(f"array {name!r} lies outside the payload")
-        if payload is not None:
-            # The arrays came with the request.
-            if store["payload_size"] != len(payload):
-                raise ValueError("store: payload_size differs from the bytes sent")
-            return np.ndarray(shape, dtype, payload, offset=item["offset"]).copy()
+            raise ValueError("an array lies outside the payload")
         if store["ring_size"] != store["slot_count"] * store["slot_size"]:
             raise ValueError("store: ring_size must equal slot_count * slot_size")
         if not 0 <= store["slot"] < store["slot_count"]:
@@ -164,31 +158,35 @@ class FakeModel:
         del self._seen[int(np.ceil(self.origin_lag)) + 1 :]
         return self._seen[min(int(np.ceil(self.origin_lag)), len(self._seen) - 1)]
 
-    def infer(self, request, payload=None):
+    def infer(self, request):
         """Check one request against the protocol and return a reply.
 
-        ``payload`` holds the arrays when they were sent with the request.
+        The observation's arrays lie in the ring ``obs.store`` names, or,
+        without it, in the request itself.
         """
         started = time.perf_counter()
         _exact("request", request, _REQUEST_KEYS, _REQUEST_REQUIRED)
         obs = request["obs"]
-        _exact("obs", obs, _OBS_KEYS)
+        _exact("obs", obs, _OBS_KEYS, _OBS_KEYS - {"store"})
         if type(obs["t_ns"]) is not int or obs["t_ns"] <= 0:
             raise ValueError("obs.t_ns must be a positive integer")
-        _exact(
-            "obs.store",
-            obs["store"],
-            _STORE_KEYS if payload is None else {"payload_size"},
-        )
+        store = obs.get("store")
+        if store is not None:
+            _exact("obs.store", store, _STORE_KEYS)
         for group in ("images", "state"):
             _exact(f"obs.{group}", obs[group], {"dt_ns", "arrays"})
-            for item in obs[group]["arrays"]:
-                _exact(f"obs.{group}.arrays[]", item, _ARRAY_KEYS)
+            for item in obs[group]["arrays"].values():
+                if store is not None:
+                    _exact(f"obs.{group}.arrays[]", item, _ARRAY_KEYS)
+                elif not isinstance(item, np.ndarray):
+                    raise ValueError(f"obs.{group}.arrays must hold the arrays")
         if obs["images"]["arrays"]:
             raise ValueError("obs.images has cameras although the card asks for none")
-        if [item["name"] for item in obs["state"]["arrays"]] != ["qpos"]:
+        if list(obs["state"]["arrays"]) != ["qpos"]:
             raise ValueError("obs.state must hold exactly the field qpos")
-        position = self._array(obs["store"], obs["state"]["arrays"], "qpos", payload)
+        position = obs["state"]["arrays"]["qpos"]
+        if store is not None:
+            position = self._array(store, position)
         history = obs["state"]["dt_ns"]
         if (
             len(history) != len(position)
@@ -232,10 +230,10 @@ class FakeModel:
         reply = {
             "id": request["id"],
             "actions": {
-                name: (actions if name == "qpos" else -actions).tolist()
+                name: (actions if name == "qpos" else -actions).astype(np.float32)
                 for name in self.fields
             },
-            "released": [] if payload is not None else [obs["store"]["sequence"]],
+            "released": [] if store is None else [store["sequence"]],
             "debug": {
                 "timing": {
                     "input_read_ms": 0.0,
@@ -261,15 +259,15 @@ class FakeModel:
         self._path = self._mapping = None
 
 
-def serve_connection(io, model):
-    """Answer one line per request until the client disconnects."""
+def serve_connection(channel, model):
+    """Answer one message per request until the client disconnects."""
     try:
-        for line in io:
-            request = {}
+        while (request := channel.receive()) is not None:
             try:
-                request = json.loads(line)
                 reply = (
-                    model.handshake() if request.get("ping") else model.infer(request)
+                    model.handshake()
+                    if request.get("ping")
+                    else model.infer(arrays(request))
                 )
             except Exception as error:  # A model must answer every request.
                 reply = {"error": str(error), "released": []}
@@ -278,8 +276,7 @@ def serve_connection(io, model):
                         reply["id"] = request["id"]
                     with contextlib.suppress(Exception):
                         reply["released"] = [request["obs"]["store"]["sequence"]]
-            io.write(json.dumps(reply, allow_nan=False) + "\n")
-            io.flush()
+            channel.send(reply)
     finally:
         model.close()
 
@@ -295,9 +292,8 @@ def serve(socket_path, model):
             print(f"fake model listening on {socket_path}", flush=True)
             while True:
                 connection, _ = server.accept()
-                with connection, connection.makefile("rw", encoding="utf-8") as io:
-                    with contextlib.suppress(ConnectionError, OSError):
-                        serve_connection(io, model)
+                with connection, contextlib.suppress(ConnectionError, OSError):
+                    serve_connection(Channel(connection), model)
         finally:
             with contextlib.suppress(FileNotFoundError):
                 if os.stat(socket_path).st_ino == inode:

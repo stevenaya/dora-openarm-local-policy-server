@@ -14,15 +14,14 @@
 
 """The two ways a request reaches the model.
 
-A local model reads the arrays from the ring and is sent only the request
-line. A model reached by HTTP is sent the same line followed by the bytes of
-the ring slot, in one POST.
+The message is the same either way. A local model is told where in the ring
+the observation's arrays lie; a model reached by HTTP is sent them in the
+message, in one POST.
 """
 
 import contextlib
 from dataclasses import dataclass
 import http.client
-import json
 import os
 import socket
 import ssl
@@ -30,6 +29,7 @@ import time
 import urllib.parse
 
 from dora_openarm_local_policy_server.protocol import parse_handshake
+from dora_openarm_local_policy_server.wire import Channel, arrays, pack, unpack
 
 # The environment variable holding the access token of a model reached by HTTP.
 TOKEN_ENV_VAR = "OPENARM_POLICY_TOKEN"
@@ -48,7 +48,7 @@ class Exchange:
 
 
 class SocketTransport:
-    """A model on this machine: one JSON line each way, the arrays stay in the ring."""
+    """A model on this machine: one message each way, the arrays stay in the ring."""
 
     # The model reads the ring itself and says when it is done with a slot.
     reads_ring = True
@@ -57,7 +57,7 @@ class SocketTransport:
         """Create the socket; ``handshake`` connects it."""
         self.path = path
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.io = None
+        self.channel = Channel(self.sock)
 
     def handshake(self, timeout, stopped):
         """Wait for the model to listen, then ask it who it is."""
@@ -76,28 +76,25 @@ class SocketTransport:
                 stopped.wait(min(0.1, remaining))
         else:
             raise InterruptedError("Policy startup cancelled")
-        self.io = self.sock.makefile("rw")
-        self.io.write('{"ping": true}\n')
-        self.io.flush()
-        response = self.io.readline()
-        if not response:
+        self.channel.send({"ping": True})
+        response = self.channel.receive()
+        if response is None:
             raise ConnectionError("Policy server closed the readiness handshake")
-        handshake = parse_handshake(json.loads(response))
+        handshake = parse_handshake(response)
         self.sock.settimeout(None)
         return handshake
 
     def ask(self, wire, written):
         """Send one request and wait for its reply; a lost connection ends the node."""
-        text = json.dumps(wire)
+        data = pack(wire)
         encoded_ns = time.perf_counter_ns()
-        self.io.write(text + "\n")
-        self.io.flush()
+        self.channel.write(data)
         sent_ns = time.perf_counter_ns()
-        response = self.io.readline()
+        response = self.channel.receive()
         answered_ns = time.perf_counter_ns()
-        if not response:
+        if response is None:
             raise ConnectionError("Policy server disconnected")
-        reply = json.loads(response)
+        reply = arrays(response)
         return Exchange(
             reply, None, encoded_ns, sent_ns, answered_ns, time.perf_counter_ns()
         )
@@ -109,18 +106,14 @@ class SocketTransport:
 
     def close(self):
         """Close the connection."""
-        with contextlib.suppress(OSError):
-            if self.io is not None:
-                self.io.close()
         self.sock.close()
 
 
 class HttpTransport:
     """A model reached by HTTP(S): the arrays travel in the request body.
 
-    GET answers the handshake. POST carries the request line, a newline and
-    the bytes of the observation's ring slot; the reply is the same JSON a
-    local model writes. A request that gets no reply is reported, not raised:
+    GET answers the handshake. POST carries the request with the arrays in
+    it, read from the ring; the reply is the message a local model sends. A request that gets no reply is reported, not raised:
     the network may be back for the next one.
     """
 
@@ -187,37 +180,42 @@ class HttpTransport:
                     f"Policy server {self.url} answered {response.status}: "
                     f"{body[:200].decode(errors='replace')}"
                 )
-            return parse_handshake(json.loads(body))
+            return parse_handshake(unpack(body))
         raise InterruptedError("Policy startup cancelled")
 
     def ask(self, wire, written):
         """Send one request with its arrays and wait for the reply."""
-        size = written.store["payload_size"]
-        # The arrays follow the line; no ring is named.
-        wire = {**wire, "obs": {**wire["obs"], "store": {"payload_size": size}}}
-        line = json.dumps(wire).encode() + b"\n"
+        # No ring is named: every array is in the message, packed from the slot.
+        obs, store = dict(wire["obs"]), written.store
+        del obs["store"]
+        for group in ("images", "state"):
+            described = obs[group]["arrays"]
+            obs[group] = {
+                **obs[group],
+                "arrays": {
+                    name: self.ring.view(store, item)
+                    for name, item in described.items()
+                },
+            }
+        body = pack({**wire, "obs": obs})
+        del obs  # the views of the ring are not kept
         encoded_ns = sent_ns = answered_ns = time.perf_counter_ns()
         reply = error = None
         try:
             connection = self._connect(self.timeout)
-            with self.ring.slot_bytes(written.store) as payload:
-                connection.request(
-                    "POST",
-                    self.target,
-                    body=(line, payload),
-                    headers={
-                        **self.headers,
-                        "Content-Type": "application/octet-stream",
-                        "Content-Length": str(len(line) + size),
-                    },
-                )
+            connection.request(
+                "POST",
+                self.target,
+                body=body,
+                headers={**self.headers, "Content-Type": "application/msgpack"},
+            )
             sent_ns = answered_ns = time.perf_counter_ns()
             response = connection.getresponse()
-            body = response.read()
+            answer = response.read()
             answered_ns = time.perf_counter_ns()
             # 400: the model refused the request and says why, as on the socket.
             if response.status in (200, 400):
-                reply = json.loads(body)
+                reply = unpack(answer)
             else:
                 error = f"HTTP {response.status}"
                 self._drop()

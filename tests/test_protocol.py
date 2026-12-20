@@ -2,6 +2,7 @@
 
 import copy
 
+import numpy as np
 import pytest
 
 from dora_openarm_local_policy_server import protocol
@@ -47,8 +48,8 @@ def card_with(path, value):
 def test_handshake_rejections():
     """Refuse a wrong protocol, a model that is not ready, and an unusable card."""
     reply = FakeModel().handshake()
-    with pytest.raises(RuntimeError, match="protocol 3"):
-        protocol.parse_handshake({**reply, "protocol": 3})
+    with pytest.raises(RuntimeError, match="protocol 4"):
+        protocol.parse_handshake({**reply, "protocol": 4})
     with pytest.raises(RuntimeError, match="protocol None"):
         protocol.parse_handshake(
             {key: value for key, value in reply.items() if key != "protocol"}
@@ -105,17 +106,21 @@ def test_reply_actions_have_every_declared_field_row_for_row():
     card = protocol.parse_handshake(
         FakeModel(fields=("qpos", "torque")).handshake()
     ).card
-    rows = [[0.0] * 16] * 2
+    rows = np.zeros((2, 16), np.float32)
     assert protocol.reply_actions({"actions": None}, card) is None
     actions = protocol.reply_actions({"actions": {"torque": rows, "qpos": rows}}, card)
     assert list(actions) == ["qpos", "torque"]  # in the card's order
+    assert actions["qpos"] == [[0.0] * 16] * 2  # plain rows from here on
     for bad in (
-        rows,  # a bare list: the field names are missing
+        rows,  # a bare array: the field names are missing
         {"qpos": rows},
         {"qpos": rows, "torque": rows, "extra": rows},
         {"qpos": rows, "torque": rows[:1]},
-        {"qpos": rows, "torque": [[0.0] * 14] * 2},
-        {"qpos": [], "torque": []},
+        {"qpos": rows, "torque": np.zeros((2, 14), np.float32)},
+        {"qpos": rows[:0], "torque": rows[:0]},
+        # Numbers as text-era lists, or in another precision, are not the format.
+        {"qpos": rows.tolist(), "torque": rows.tolist()},
+        {"qpos": rows, "torque": rows.astype(np.float64)},
     ):
         with pytest.raises(ValueError, match="Reply actions"):
             protocol.reply_actions({"actions": bad}, card)
