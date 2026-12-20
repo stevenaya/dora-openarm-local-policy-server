@@ -1,7 +1,6 @@
 """Application-owned shared-memory transport for policy observations."""
 
 from dataclasses import dataclass
-import math
 import mmap
 import os
 import tempfile
@@ -12,13 +11,6 @@ import pyarrow as pa
 
 SHM_RING_TRANSPORT = "shm_ring_v1"
 _ALIGNMENT = 64
-_CAMERA_FIELDS = (
-    "camera_wrist_right",
-    "camera_wrist_left",
-    "camera_head_left",
-    "camera_head_right",
-    "camera_ceiling",
-)
 
 
 class ShmRingCapacityError(RuntimeError):
@@ -30,8 +22,15 @@ class ShmWriteResult:
     """One observation copied into a ring slot, described for the wire."""
 
     store: dict  # where the bytes are: the ring file and this observation's slot
-    fields: list  # one entry per array: name, dtype, shape, offset within the slot
+    images: list  # one entry per camera: name, dtype, shape, offset within the slot
+    state: list  # the same for every state field the model reads
+    image_timestamps_ns: list  # snapshot time of every image row
+    state_timestamps_ns: list  # snapshot time of every state row
+    # Per-row source times, {camera: [ns, ...]} and {arm: [ns, ...]}.
+    image_source_timestamps: dict
+    state_source_timestamps: dict
     prompt: str | None
+    observation_id: int
     resource: tuple[str, str, int]
     bytes_written: int
 
@@ -40,148 +39,81 @@ def _align(value, alignment=_ALIGNMENT):
     return (int(value) + alignment - 1) // alignment * alignment
 
 
-def _reshape_list_field(field, element_shape, name):
-    offsets = field.offsets.to_numpy(zero_copy_only=True)
-    expected_size = int(np.prod(element_shape))
-    if len(field) == 0 or np.any(np.diff(offsets) != expected_size):
+def _table(observation, name):
+    """Return the rows of one of the observation's two tables as a struct array."""
+    rows = observation.field(name).flatten()
+    if len(observation) != 1 or len(rows) == 0:
+        raise ValueError(f"Observation must be one row with a nonempty {name} table")
+    return rows
+
+
+def _source_times(rows):
+    names = {field.name for field in rows.type}
+    if "source_timestamp_ns" not in names:
+        return {}
+    column = rows.field("source_timestamp_ns")
+    return {field.name: column.field(field.name).to_pylist() for field in column.type}
+
+
+def _image(column, name):
+    """View one camera column as uint8 [rows, height, width, 3] without a copy."""
+    if not isinstance(column.type, pa.FixedShapeTensorType):
         raise ValueError(
-            f"Observation field {name!r} must contain fixed-size "
-            f"elements with shape {element_shape}"
+            f"Observation camera {name!r} arrived without its shape: it must be a "
+            "fixed-shape tensor column (pyarrow 12 or newer on both nodes)"
         )
-
-    start = int(offsets[0])
-    stop = int(offsets[-1])
-    values = field.values.slice(start, stop - start).to_numpy(zero_copy_only=True)
-    return values.reshape(len(field), *element_shape)
-
-
-_STATE_HISTORY_METADATA = (
-    "state_history_delta_indices",
-    "state_history_hz",
-    "state_history_timestamps",
-)
-
-
-def _integers(value):
-    return tuple(map(int, value.split(",") if isinstance(value, str) else value))
-
-
-def _validate_state_history(state_history, position, metadata):
-    """Check the optional independent state timeline against its metadata."""
-    supplied = [key in metadata for key in _STATE_HISTORY_METADATA]
-    if state_history is None:
-        if any(supplied):
-            raise ValueError("state_history metadata requires a state_history field")
-        return
-    if not all(supplied):
+    shape = tuple(column.type.shape)
+    if column.type.value_type != pa.uint8() or len(shape) != 3 or shape[2] != 3:
         raise ValueError(
-            "state_history requires offsets, rate, and timestamps metadata"
+            f"Observation camera {name!r} must be uint8 [height, width, 3]"
         )
+    values = column.storage.flatten().to_numpy(zero_copy_only=True)
+    return values.reshape(len(column), *shape)
+
+
+def _state_rows(column, name):
+    """View one state field as float32 [rows, width] without a copy."""
+    if column.type != pa.list_(pa.float32()):
+        raise ValueError(
+            f"Observation state {name!r} is {column.type}; a model reads list<float32> fields"
+        )
+    offsets = column.offsets.to_numpy(zero_copy_only=True)
+    widths = np.diff(offsets)
     if (
-        state_history.dtype != np.float32
-        or state_history.ndim != 2
-        or not len(state_history)
-        or state_history.shape[1] != position.shape[1]
-    ):
-        raise ValueError("state_history must be float32 [history, position_dof]")
-    if not np.isfinite(state_history).all():
-        raise ValueError("Non-finite state_history")
-    indices = _integers(metadata["state_history_delta_indices"])
-    if (
-        len(indices) != len(state_history)
-        or indices[-1] != 0
-        or tuple(sorted(set(indices))) != indices
+        column.null_count
+        or not widths.size
+        or widths[0] == 0
+        or np.any(widths != widths[0])
     ):
         raise ValueError(
-            "state_history offsets must be unique, increasing, causal, and end at zero"
+            f"Observation state {name!r} rows must be non-empty and of equal length"
         )
-    rate = float(metadata["state_history_hz"])
-    if not math.isfinite(rate) or rate <= 0:
-        raise ValueError("state_history_hz must be positive and finite")
-    stamps = _integers(metadata["state_history_timestamps"])
-    current = int(metadata["timestamp"])
-    if (
-        len(stamps) != len(indices)
-        or any(a > b for a, b in zip(stamps, stamps[1:]))
-        or stamps[-1] != current
-    ):
-        raise ValueError(
-            "state_history timestamps must be chronological, causal, "
-            "and end at current timestamp"
-        )
-    if not np.array_equal(state_history[-1], position[-1]):
-        raise ValueError(
-            "Current state_history sample differs from current position row"
-        )
+    values = column.values.slice(int(offsets[0]), int(offsets[-1] - offsets[0]))
+    return values.to_numpy(zero_copy_only=True).reshape(len(column), int(widths[0]))
 
 
-def _state_history(observation, metadata, position):
-    """Read the state matrix stored only in the current (last) image row, as an owned array.
-
-    The optional field is list<list<float32>>; every row but the last is null.
-    """
-    if "state_history" not in {field.name for field in observation.type}:
-        _validate_state_history(None, position, metadata)
-        return None
-    column = observation.field("state_history")
-    if (
-        not pa.types.is_list(column.type)
-        or not pa.types.is_list(column.type.value_type)
-        or not pa.types.is_float32(column.type.value_type.value_type)
-    ):
-        raise ValueError("Arrow state_history must be list<list<float32>>")
-    if (
-        len(column) != len(position)
-        or column.null_count != len(column) - 1
-        or not column[-1].is_valid
-    ):
-        raise ValueError(
-            "Arrow state_history must occur only in the current image/qpos row"
-        )
-    try:
-        history = np.array(column[-1].as_py(), dtype=np.float32, copy=True, order="C")
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            "Arrow state_history contains a ragged/invalid state matrix"
-        ) from error
-    _validate_state_history(history, position, metadata)
-    return history
-
-
-def _observation_arrays(observation, metadata):
-    field_names = {field.name for field in observation.type.fields}
-    position = observation.field("position")
-    if len(position) == 0:
-        raise ValueError("Observation position history cannot be empty")
-    position_offsets = position.offsets.to_numpy(zero_copy_only=True)
-    position_size = int(position_offsets[1] - position_offsets[0])
-
-    arrays = {
-        "position": _reshape_list_field(
-            position,
-            (position_size,),
-            "position",
-        )
+def _observation_arrays(observation, state_fields):
+    """Read the observer's two tables: every camera sent, and the state fields asked for."""
+    images, states = _table(observation, "images"), _table(observation, "states")
+    cameras = {
+        field.name: _image(images.field(field.name), field.name)
+        for field in images.type
+        if field.name not in ("timestamp_ns", "source_timestamp_ns")
     }
-    state_history = _state_history(observation, metadata, arrays["position"])
-    if state_history is not None:
-        # Independent state cadence; do not repeat the matrix for every image.
-        arrays["state_history"] = state_history
-    for name in _CAMERA_FIELDS:
-        if name not in field_names:
-            continue
-        height = int(metadata[f"{name}.height"])
-        width = int(metadata[f"{name}.width"])
-        arrays[name] = _reshape_list_field(
-            observation.field(name),
-            (height, width, 3),
-            name,
+    state = states.field("state")
+    available = {field.name for field in state.type}
+    missing = [name for name in state_fields if name not in available]
+    if missing:
+        raise ValueError(
+            f"The model reads the state fields {missing}, which the observation does not "
+            f"have; it has {sorted(available)}"
         )
-
-    prompt = None
-    if "task_prompt" in field_names:
-        prompt = observation[-1]["task_prompt"].as_py()
-    return arrays, prompt
+    return (
+        cameras,
+        {name: _state_rows(state.field(name), name) for name in state_fields},
+        images,
+        states,
+    )
 
 
 class SharedMemoryRingWriter:
@@ -242,13 +174,17 @@ class SharedMemoryRingWriter:
                 return slot
         raise RuntimeError("No free shared-memory policy ring slot")
 
-    def write(self, observation, metadata, protected_resources=()):
-        """Copy one observation into a slot and return its wire description."""
-        arrays, prompt = _observation_arrays(observation, metadata)
+    def write(self, observation, state_fields, protected_resources=()):
+        """Copy one observation into a slot and return its wire description.
+
+        Every camera the observer sent goes in, and of the state the fields in
+        ``state_fields``.
+        """
+        cameras, state, images, states = _observation_arrays(observation, state_fields)
+        arrays = {**cameras, **state}
         layout = {}
         payload_size = 0
         for name, array in arrays.items():
-            array = np.asarray(array)
             offset = _align(payload_size)
             layout[name] = {
                 "name": name,
@@ -291,8 +227,14 @@ class SharedMemoryRingWriter:
         }
         return ShmWriteResult(
             store=store,
-            fields=list(layout.values()),
-            prompt=prompt,
+            images=[layout[name] for name in cameras],
+            state=[layout[name] for name in state],
+            image_timestamps_ns=images.field("timestamp_ns").to_pylist(),
+            state_timestamps_ns=states.field("timestamp_ns").to_pylist(),
+            image_source_timestamps=_source_times(images),
+            state_source_timestamps=_source_times(states),
+            prompt=observation.field("task_prompt")[0].as_py(),
+            observation_id=observation.field("id")[0].as_py(),
             resource=(SHM_RING_TRANSPORT, self.path, slot),
             bytes_written=payload_size,
         )

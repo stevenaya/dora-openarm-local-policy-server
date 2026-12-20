@@ -20,9 +20,10 @@ T0 = 1_700_000_000_000_000_000
 class Node:
     """Feed Start and one observation once the node reports ready; stop after actions."""
 
-    def __init__(self):
-        """Start with an empty event queue."""
+    def __init__(self, observation=None):
+        """Start with an empty event queue; ``observation`` is the one fed after Start."""
         self.events, self.outputs = queue.Queue(), []
+        self.first = make_observation(T0) if observation is None else observation
 
     def next(self, timeout):
         """Return the next queued event, or a timeout error like Dora does."""
@@ -50,7 +51,7 @@ class Node:
                 {
                     "type": "INPUT",
                     "id": "observation",
-                    "value": make_observation(),
+                    "value": self.first,
                     "metadata": make_metadata(T0),
                 }
             )
@@ -75,9 +76,7 @@ def run(monkeypatch, tmp_path, handler, node=None, **settings):
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     writer = SharedMemoryRingWriter(str(tmp_path))
-    config = Config(
-        socket=path, loop_timing_log_every=0, start_timeout_sec=5, **settings
-    )
+    config = Config(socket=path, transport_log_every=0, start_timeout_sec=5, **settings)
     error = None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -101,22 +100,36 @@ def statuses(node):
 
 
 def test_handshake_request_and_actions(monkeypatch, tmp_path):
-    """Handshake, send one protocol-3 request and publish timed rows."""
-    model = FakeModel(horizon=5)
+    """Handshake, tell the observer what to send, send one request and publish timed rows."""
+    model = FakeModel(horizon=5, state_history_dt_ns=(-50_000_000, 0))
     node, error = run(
         monkeypatch,
         tmp_path,
         lambda io: serve_connection(io, model),
+        # The observer sends the state history the model asked for.
+        node=Node(make_observation(T0, state_dt_ns=(-50_000_000, 0))),
         action_window_size=3,
     )
     assert error is None and [status for status, _ in statuses(node)] == [
         "loading",
         "ready",
     ]
+    # Before it reports ready the node tells the observer what the model reads.
+    names = [name for name, _, _ in node.outputs]
+    assert names.index("observer_config") < names.index("status", 1)
+    _, config, _ = node.outputs[names.index("observer_config")]
+    assert config.type == bridge.OBSERVER_CONFIG_TYPE and config.to_pylist() == [
+        {
+            "cameras": [],
+            "image_history_dt_ns": [0],
+            "state_history_dt_ns": [-50_000_000, 0],
+        }
+    ]
+
     (request,) = model.requests
-    assert request["reset"] is True and request["obs"]["prompt"] == ""
-    store = request["obs"]["arrays"]["store"]
-    assert set(store) == {
+    assert request["reset"] is True and request["restart"] is True
+    assert request["obs"]["prompt"] == "task" and request["obs"]["t_ns"] == T0
+    assert set(request["obs"]["store"]) == {
         "path",
         "ring_size",
         "slot_count",
@@ -125,33 +138,38 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         "sequence",
         "payload_size",
     }
-    assert request["obs"]["arrays"]["fields"] == [
-        {"name": "position", "dtype": "<f4", "shape": [1, 16], "offset": 0}
-    ]
+    assert request["obs"]["images"] == {"dt_ns": [0], "arrays": []}
+    assert request["obs"]["state"] == {
+        "dt_ns": [-50_000_000, 0],
+        "arrays": [{"name": "qpos", "dtype": "<f4", "shape": [2, 16], "offset": 0}],
+    }
     name, values, metadata = next(
         output for output in node.outputs if output[0] == "actions"
     )
     # One row per action, each with its time; the metadata only labels the chunk.
     assert values.type == pa.struct(
-        [("timestamp_ns", pa.int64()), ("action", pa.list_(pa.float32()))]
+        [
+            ("timestamp_ns", pa.int64()),
+            ("action", pa.struct([("qpos", pa.list_(pa.float32()))])),
+        ]
     )
     assert values.field("timestamp_ns").to_pylist() == [0, 33333333, 66666666]
-    assert values.field("action")[0].as_py() == pytest.approx(
-        [0.5] * 16
-    )  # the stand-in model holds the pose
+    assert values.field("action").field("qpos")[0].as_py() == pytest.approx(
+        [1.5] * 16
+    )  # the stand-in model holds the newest pose
     assert set(metadata) == {"chunk_id", "reset", "episode_attempt_id"}
     assert metadata["reset"] is True
     assert metadata["chunk_id"] == request["id"]
-    assert all(value is not None for value in metadata.values())
     # The reply is recorded once, after the chunk went to the executor.
     assert [output[0] for output in node.outputs[-2:]] == ["actions", "record"]
     _, record, metadata = node.outputs[-1]
-    assert record.type == bridge.RECORD_TYPE and len(record) == 1
-    assert metadata == {"episode_attempt_id": "attempt"}
+    assert len(record) == 1 and metadata == {"episode_attempt_id": "attempt"}
     (row,) = record.to_pylist()
-    assert row["chunk_id"] == request["id"] and row["observation_timestamp_ns"] == T0
-    assert row["observation_id"] == 1
-    assert len(row["actions"]) == 5 and row["window_rows"] == 3
+    assert row["reply"]["chunk_id"] == request["id"]
+    assert row["observation"]["timestamp_ns"] == T0 and row["observation"]["id"] == 1
+    assert T0 < row["timing"]["observation_received_ns"] <= row["timing"]["sent_ns"]
+    assert row["timing"]["sent_ns"] <= row["timing"]["received_ns"]
+    assert len(row["reply"]["actions"]) == 5 and row["reply"]["window_rows"] == 3
     # Whoever records the run gets the model card with the ready status.
     ready = next(
         metadata
@@ -162,20 +180,18 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
 
 
 def test_old_protocol_is_refused(monkeypatch, tmp_path):
-    """Refuse a model that does not announce protocol 3."""
+    """Refuse a model that does not announce protocol 4."""
 
     def old_model(io):
         io.readline()
-        io.write(
-            json.dumps({"ready": True, "input_mode": "copy", "shm_slot_count": 3})
-            + "\n"
-        )
+        io.write(json.dumps({"ready": True, "protocol": 3, "shm_slot_count": 3}) + "\n")
         io.flush()
         io.readline()
 
     node, error = run(monkeypatch, tmp_path, old_model)
-    assert "requires 3" in str(error)
+    assert "requires 4" in str(error)
     assert statuses(node)[-1][0] == "error" and "protocol" in statuses(node)[-1][1]
+    assert "observer_config" not in [name for name, _, _ in node.outputs]
 
 
 def test_model_error_text_reaches_the_status(monkeypatch, tmp_path):
@@ -200,7 +216,7 @@ def test_model_error_text_reaches_the_status(monkeypatch, tmp_path):
 
 
 class PlayingNode(Node):
-    """An executor that adopts the first chunk and reports it completed 50 ms after T0."""
+    """An executor that adopts the first chunk and reports it completed 50 ns after T0."""
 
     def send_output(self, name, values, metadata):
         """Answer the first chunk with its receipts and observations around its end."""
@@ -211,7 +227,11 @@ class PlayingNode(Node):
         elif name == "actions" and not self.played:
             self.played = True
             chunk_id = metadata["chunk_id"]
-            completed = {"chunk_id": chunk_id, "status": "completed", "timestamp_ns": T0 + 50}
+            completed = {
+                "chunk_id": chunk_id,
+                "status": "completed",
+                "timestamp_ns": T0 + 50,
+            }
             for kind, value in (
                 ("receipt", receipt_for(chunk_id, T0 + 5, [[0.0] * 16] * 3)),
                 ("observation", T0 + 10),  # the arm is moving
@@ -223,7 +243,7 @@ class PlayingNode(Node):
                     {
                         "type": "INPUT",
                         "id": kind,
-                        "value": make_observation()
+                        "value": make_observation(value)
                         if kind == "observation"
                         else receipt_message(value),
                         "metadata": make_metadata(value)
@@ -244,7 +264,7 @@ class PlayingNode(Node):
 
 def test_stop_and_go_asks_again_only_from_an_observation_at_rest(monkeypatch, tmp_path):
     """The second request waits for the completed receipt and an observation after it."""
-    model = FakeModel(horizon=3, timestamp=True)
+    model = FakeModel(horizon=3)
     node, error = run(
         monkeypatch,
         tmp_path,
@@ -255,5 +275,26 @@ def test_stop_and_go_asks_again_only_from_an_observation_at_rest(monkeypatch, tm
     )
     assert error is None
     assert [request["obs"]["t_ns"] for request in model.requests] == [T0, T0 + 60]
+    assert [request["restart"] for request in model.requests] == [True, True]
     second = node.records[-1][1].to_pylist()[0]
-    assert second["restart_reason"] == "stop-and-go"
+    assert second["decision"]["restart"] is True
+    assert second["observation"]["timestamp_ns"] == T0 + 60
+
+
+def observation_with_id(value):
+    """Build an observation that only carries its id."""
+    return pa.StructArray.from_arrays(
+        [pa.array([value], type=pa.int64())], names=["id"]
+    )
+
+
+def test_an_observation_id_going_back_is_warned_about_but_starts_no_episode(caplog):
+    """Only Start and a new attempt id start an episode; a smaller id is only reported."""
+    state = bridge._new_prepare_state()
+    assert bridge._start_episode(state) == 1
+    bridge._note_observation_id(observation_with_id(10), state)
+    bridge._note_observation_id(observation_with_id(11), state)
+    assert not caplog.records
+    bridge._note_observation_id(observation_with_id(3), state)
+    assert state["generation"] == 1 and "went back from 11 to 3" in caplog.text
+    assert state["previous_observation_id"] == 3

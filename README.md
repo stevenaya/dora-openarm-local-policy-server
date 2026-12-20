@@ -10,10 +10,12 @@ The model only predicts.
 - Settings come from the experiment file's `policy_node` section, passed whole
   as JSON in `POLICY_NODE`.
 - The node neither blends nor filters commands; that remains in the executor.
-- The node writes no file. Each reply is published on `record` for the recorder,
+- Once the model is ready the node tells the observer, on `observer_config`,
+  which cameras and which image and state history the model reads.
+- The node writes no file. Each request is published on `record` for the recorder,
   and the model card travels with the `ready` status.
 
-See [serving](docs/serving.md) for the settings, the message layout (protocol 3),
+See [serving](docs/serving.md) for the settings, the message layout (protocol 4),
 takeover timing and the executor contract.
 
 ## Running without a real model

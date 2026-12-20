@@ -17,7 +17,9 @@ class Config(BaseModel):
     """Everything the policy node can be told from outside."""
 
     # strict: "10" is not a number and "yes" is not a boolean.
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, allow_inf_nan=False
+    )
 
     socket: str
     start_timeout_sec: float = Field(600.0, gt=0)
@@ -26,23 +28,28 @@ class Config(BaseModel):
     # Rows executed less than this long after the model's observation are left out.
     action_skip_ms: float = Field(0.0, ge=0)
     action_window_size: int | None = Field(None, gt=0)
-    reset_gap: float | None = Field(1.0, ge=0)
-    timing_log_every: int = Field(1, ge=0)
-    loop_timing_log_every: int = Field(20, ge=0)
-    prompt: str = ""
-    # Execution interval = model interval * time_scale (2 = half speed).
-    time_scale: float = Field(1.0, gt=0)
+    # Every Nth request is logged with what was decided for it; 0: none.
+    request_log_every: int = Field(1, ge=0)
+    # Every Nth observation is logged with where its time went on the way to
+    # the model and back; 0: none.
+    transport_log_every: int = Field(20, ge=0)
+    # How fast the model's rows are played: 1 as the model timed them, 0.5 at
+    # half speed (the interval between rows = the model's interval / this).
+    playback_rate: float = Field(1.0, gt=0)
     # aligned: every row is executed at its own time. immediate: played from arrival.
     takeover_mode: Literal["aligned", "immediate"] = "aligned"
     # Expected takeover = request sent + delay estimate + this margin.
     takeover_margin_ms: float = 10.0
-    # Models with a prior only: a chunk the executor would take over later than this
-    # after the expected takeover is rejected. None: only the end of the running plan
-    # limits the takeover.
-    rtc_max_lateness_ms: float | None = Field(0.0, ge=0)
+    # Models with a prior, aligned only: a chunk the executor would take over later
+    # than this after the expected takeover is rejected. None: only the end of the
+    # running plan limits the takeover.
+    rtc_takeover_tolerance_ms: float | None = Field(0.0, ge=0)
+    # Models with a prior only: take the new chunk to take over this long after the
+    # time its rows count from, instead of estimating it from the measured delay.
+    rtc_manual_frozen_ms: float | None = Field(None, ge=0)
     # How much older than its timestamp the observation is taken to be: row 0 is
     # placed this long before the observation time. For delays nothing measures.
-    observation_latency_ms: float = 0.0
+    observation_delay_ms: float = 0.0
 
     @model_validator(mode="after")
     def _stop_and_go_window(self):

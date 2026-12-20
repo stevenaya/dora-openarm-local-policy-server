@@ -1,4 +1,6 @@
-"""Handshake and message layout."""
+"""Handshake, model card and reply layout."""
+
+import copy
 
 import pytest
 
@@ -7,29 +9,46 @@ from dora_openarm_local_policy_server.fake_model import FakeModel
 
 
 def test_handshake_reads_card_declarations():
-    """Read rate, horizon and the prior/timestamp declarations from the card."""
+    """Read what the model takes in and gives back from the card."""
     shake = protocol.parse_handshake(
-        FakeModel(prior=True, timestamp=True, horizon=20).handshake()
+        FakeModel(
+            prior=True,
+            horizon=20,
+            origin_lag=1.5,
+            fields=("qpos", "torque"),
+            state_history_dt_ns=(-100, 0),
+        ).handshake()
     )
     card = shake.card
-    assert (card.action_hz, card.horizon, card.wants_prior, card.wants_timestamp) == (
+    assert (card.action_hz, card.horizon, card.wants_prior, card.origin_lag) == (
         30.0,
         20,
         True,
-        True,
+        1.5,
     )
-    assert (
-        shake.shm_slot_count == 3
-        and shake.input_mode == "copy"
-        and card.origin_lag == 0.0
-    )
+    assert card.cameras == () and card.image_history_dt_ns == (0,)
+    assert card.state_fields == ("qpos",) and card.state_history_dt_ns == (-100, 0)
+    assert card.action_fields == ("qpos", "torque")
+    assert card.state_parts == card.action_parts == (("right", 8), ("left", 8))
+    assert card.action_width == 16
+    assert shake.shm_slot_count == 3 and shake.zero_copy_input is False
+
+
+def card_with(path, value):
+    """Build the stand-in model handshake with one card entry replaced."""
+    reply = copy.deepcopy(FakeModel().handshake())
+    target = reply["card"]
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return reply
 
 
 def test_handshake_rejections():
     """Refuse a wrong protocol, a model that is not ready, and an unusable card."""
     reply = FakeModel().handshake()
-    with pytest.raises(RuntimeError, match="protocol 2"):
-        protocol.parse_handshake({**reply, "protocol": 2})
+    with pytest.raises(RuntimeError, match="protocol 3"):
+        protocol.parse_handshake({**reply, "protocol": 3})
     with pytest.raises(RuntimeError, match="protocol None"):
         protocol.parse_handshake(
             {key: value for key, value in reply.items() if key != "protocol"}
@@ -38,8 +57,28 @@ def test_handshake_rejections():
         protocol.parse_handshake({"ready": False, "error": "warming up"})
     with pytest.raises(RuntimeError, match="model card"):
         protocol.parse_handshake({**reply, "card": None})
+    with pytest.raises(RuntimeError, match="zero_copy_input"):
+        protocol.parse_handshake({**reply, "zero_copy_input": "copy"})
     with pytest.raises(RuntimeError, match="action.hz"):
         protocol.parse_handshake(FakeModel(prior=True, reply_dt=True).handshake())
+    for path, value, message in (
+        # The executor commands the arms from qpos.
+        (("action", "fields"), ["torque"], "must include qpos"),
+        (("action", "fields"), ["qpos", "qpos"], "distinct names"),
+        (("action", "parts"), [], "action.parts"),
+        (("action", "origin_lag"), -1.0, "origin_lag"),
+        (("observation", "state", "fields"), [], "must not be empty"),
+        (("observation", "state", "history_dt_ns"), [-100], "end at 0"),
+        (("observation", "images", "history_dt_ns"), [0, -100, 0], "end at 0"),
+        (("observation", "state", "parts"), [{"name": "right"}], "state.parts"),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            protocol.parse_handshake(card_with(path, value))
+    # No list of cameras means every camera.
+    every = protocol.parse_handshake(
+        card_with(("observation", "images", "cameras"), None)
+    )
+    assert every.card.cameras is None
 
 
 def test_history_rows_run_oldest_to_newest():
@@ -52,10 +91,48 @@ def test_history_rows_run_oldest_to_newest():
 
 def test_reply_checks():
     """Raise the model's error text first, then an identifier mismatch."""
-    protocol.check_reply({"id": "a", "actions": []}, "a")
+    protocol.check_reply({"id": "a", "actions": None}, "a")
     with pytest.raises(RuntimeError, match="out of memory"):
         protocol.check_reply(
             {"error": "out of memory"}, "a"
         )  # no id: the model's own text
     with pytest.raises(RuntimeError, match="expected 'a'"):
         protocol.check_reply({"id": "b"}, "a")
+
+
+def test_reply_actions_have_every_declared_field_row_for_row():
+    """A reply gives all of the card's action fields, equally long and of the card's width."""
+    card = protocol.parse_handshake(
+        FakeModel(fields=("qpos", "torque")).handshake()
+    ).card
+    rows = [[0.0] * 16] * 2
+    assert protocol.reply_actions({"actions": None}, card) is None
+    actions = protocol.reply_actions({"actions": {"torque": rows, "qpos": rows}}, card)
+    assert list(actions) == ["qpos", "torque"]  # in the card's order
+    for bad in (
+        rows,  # a bare list: the field names are missing
+        {"qpos": rows},
+        {"qpos": rows, "torque": rows, "extra": rows},
+        {"qpos": rows, "torque": rows[:1]},
+        {"qpos": rows, "torque": [[0.0] * 14] * 2},
+        {"qpos": [], "torque": []},
+    ):
+        with pytest.raises(ValueError, match="Reply actions"):
+            protocol.reply_actions({"actions": bad}, card)
+
+
+def test_reply_timing_is_the_runtimes_three_numbers():
+    """A model's own measurements belong in the log, not beside the runtime's."""
+    timing = {"input_read_ms": 1, "predict_ms": 2.5, "total_ms": 4}
+    assert protocol.reply_timing({"debug": {"timing": timing}}) == {
+        "input_read_ms": 1.0,
+        "predict_ms": 2.5,
+        "total_ms": 4.0,
+    }
+    for bad in (
+        {},
+        {"debug": {"timing": {**timing, "denoise_ms": 1.0}}},
+        {"debug": {"timing": {"predict_ms": 2.5}}},
+    ):
+        with pytest.raises(ValueError, match="debug.timing"):
+            protocol.reply_timing(bad)

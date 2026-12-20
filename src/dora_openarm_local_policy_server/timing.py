@@ -1,4 +1,4 @@
-"""Time bookkeeping owned by the policy node: delay estimate, old trajectory, row times.
+"""Time bookkeeping owned by the policy node: delay estimate, running plan, row times.
 
 Everything here is plain arithmetic on integer nanoseconds of this machine's
 wall clock. No sockets, no Dora, no model.
@@ -8,9 +8,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-# How much already-executed trajectory to keep behind the newest plan.
-_HISTORY_NS = 5_000_000_000
-
 
 class DelayEstimate:
     """Request-to-executor delay: first sample, then a 0.9 / 0.1 moving average."""
@@ -18,34 +15,32 @@ class DelayEstimate:
     def __init__(self):
         """Start without an estimate."""
         self.value_ns = None
-        self._replace_next = False
-
-    def parameters_changed(self):
-        """Inference parameters changed: the next sample replaces the estimate."""
-        self._replace_next = True
 
     def update(self, sample_ns):
         """Fold one measured delay into the estimate."""
         if sample_ns < 0:
             return
-        if self.value_ns is None or self._replace_next:
+        if self.value_ns is None:
             self.value_ns = float(sample_ns)
         else:
             self.value_ns = 0.9 * self.value_ns + 0.1 * sample_ns
-        self._replace_next = False
 
 
-class Timeline:
-    """The trajectory the executor is following, stitched from its adopted plans."""
+class Plan:
+    """The trajectory the executor is following, as its newest ``adopted`` receipt reports it.
+
+    One receipt holds all of it: what the old plan commanded before the
+    takeover, then the new plan. Nothing is stitched together here.
+    """
 
     def __init__(self):
         """Start empty."""
         self.clear()
 
     def clear(self):
-        """Forget every plan (new episode)."""
+        """Forget the plan (new episode)."""
         self.times = np.empty(0, dtype=np.int64)
-        self.positions = None
+        self.values = {}
         self.chunk_id = ""
 
     @property
@@ -58,38 +53,57 @@ class Timeline:
         """Time of the last planned row."""
         return int(self.times[-1])
 
-    def adopt(self, chunk_id, timestamps_ns, positions):
-        """Append a newly adopted plan; rows of older plans at or after its start are dropped."""
+    def adopt(self, chunk_id, timestamps_ns, values):
+        """Replace the plan with a newly adopted one: ``{field: [rows, width]}``."""
         times = np.asarray(timestamps_ns, dtype=np.int64)
-        positions = np.asarray(positions, dtype=np.float32)
-        if times.size == 0 or positions.ndim != 2 or len(positions) != times.size:
-            raise ValueError("Execution plan needs one timestamp per position row")
-        if not self.empty and self.positions.shape[1] == positions.shape[1]:
-            keep = (self.times < times[0]) & (self.times >= times[0] - _HISTORY_NS)
-            times = np.concatenate((self.times[keep], times))
-            positions = np.concatenate((self.positions[keep], positions))
-        self.times, self.positions = times, positions
-        self.chunk_id = chunk_id
+        values = {
+            name: np.asarray(rows, dtype=np.float32) for name, rows in values.items()
+        }
+        if times.size == 0 or any(
+            rows.ndim != 2 or len(rows) != times.size for rows in values.values()
+        ):
+            raise ValueError(
+                "Execution plan needs one timestamp per row of every field"
+            )
+        self.times, self.values, self.chunk_id = times, values, chunk_id
 
-    def sample(self, times_ns):
-        """Read the trajectory at ``times_ns``; only the times it covers.
+    def sample(self, times_ns, fields):
+        """Read ``fields`` of the trajectory at ``times_ns``; only the times it covers.
 
-        Before the first plan the arms were holding still, so times earlier than
-        the first row read as that row. Returns None when the first time lies
-        after the last planned row.
+        Times earlier than the first row read as that row. Returns
+        ``(times, {field: rows})``, or None when the first time lies after the
+        last planned row or the plan lacks one of the fields.
         """
         times = np.asarray(times_ns, dtype=np.int64)
-        if self.empty or times[0] > self.times[-1]:
+        if self.empty or times[0] > self.times[-1] or set(fields) - set(self.values):
             return None
-        query = times[times <= self.times[-1]] - self.times[0]
+        covered = times[times <= self.times[-1]]
+        query = covered - self.times[0]
         source = (self.times - self.times[0]).astype(np.float64)
-        return np.stack(
-            [
-                np.interp(query, source, self.positions[:, column])
-                for column in range(self.positions.shape[1])
-            ],
-            axis=-1,
-        ).astype(np.float32)
+        return covered, {
+            name: np.stack(
+                [
+                    np.interp(query, source, self.values[name][:, column])
+                    for column in range(self.values[name].shape[1])
+                ],
+                axis=-1,
+            ).astype(np.float32)
+            for name in fields
+        }
+
+
+def lagged_ns(observations_ns, lag):
+    """Observation time ``lag`` requests back; the fraction is linear in time.
+
+    ``observations_ns`` lists the requests' observation times, newest first.
+    With fewer requests than ``lag`` reaches back, the oldest.
+    """
+    lag = min(float(lag), len(observations_ns) - 1)
+    whole = int(lag)
+    if whole == lag:
+        return int(observations_ns[whole])
+    newer, older = observations_ns[whole], observations_ns[whole + 1]
+    return int(newer) - round((lag - whole) * (int(newer) - int(older)))
 
 
 def next_command_ns(time_ns, period_ns):
@@ -128,27 +142,31 @@ def reply_offsets_ns(dt_ns, rows):
     """Check the times a reply gives for its own rows, relative to the observation."""
     offsets = [int(value) for value in dt_ns]
     if len(offsets) != rows:
-        raise ValueError(f"Reply dt_ns has {len(offsets)} entries for {rows} action rows")
+        raise ValueError(
+            f"Reply dt_ns has {len(offsets)} entries for {rows} action rows"
+        )
     if any(b <= a for a, b in zip(offsets, offsets[1:])):
         raise ValueError("Reply dt_ns must be strictly increasing")
     return offsets
 
 
-def scaled(offsets_ns, time_scale):
-    """Stretch the offsets about the observation time by ``time_scale``."""
-    if time_scale == 1.0:
+def played_at(offsets_ns, playback_rate):
+    """Offsets of the rows when played at ``playback_rate`` (0.5 = half speed)."""
+    if playback_rate == 1.0:
         return list(offsets_ns)
-    result = [round(value * time_scale) for value in offsets_ns]
+    result = [round(value / playback_rate) for value in offsets_ns]
     if any(b <= a for a, b in zip(result, result[1:])):
         raise ValueError(
-            "time_scale collapses two action rows onto the same nanosecond"
+            "playback_rate collapses two action rows onto the same nanosecond"
         )
     return result
 
 
 def rows_before(times_ns, instant_ns):
     """Rows of a chunk that lie before ``instant_ns`` and will not be executed."""
-    return int(np.searchsorted(np.asarray(times_ns, dtype=np.int64), instant_ns, side="left"))
+    return int(
+        np.searchsorted(np.asarray(times_ns, dtype=np.int64), instant_ns, side="left")
+    )
 
 
 @dataclass(frozen=True)
@@ -179,7 +197,9 @@ def handoff(
     start = min(rows_before(absolute, floor_ns), rows - 1)
     first = start
     if mode == "aligned" and expected_ns is not None:
-        first = max(start, int(np.searchsorted(absolute, expected_ns, side="right")) - 1)
+        first = max(
+            start, int(np.searchsorted(absolute, expected_ns, side="right")) - 1
+        )
     end = rows if window_size is None else min(rows, first + int(window_size))
     if mode == "immediate":
         base = offsets_ns[start]

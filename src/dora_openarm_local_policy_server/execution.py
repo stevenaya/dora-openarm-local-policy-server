@@ -12,8 +12,8 @@ def reset_execution(state):
 def read_receipt(value):
     """Turn one receipt message into a dict; None for an empty message.
 
-    The plan of an adoption is handed on as ``(times, actions)`` arrays, read
-    from the message's columns rather than row by row.
+    The plan of an adoption is handed on as ``(times, {field: rows})`` arrays,
+    read from the message's columns rather than row by row.
     """
     if not len(value):
         return None
@@ -23,8 +23,17 @@ def read_receipt(value):
     if plan is not None:
         rows = plan.flatten()
         times = rows.field("timestamp_ns").to_numpy(zero_copy_only=False)
-        actions = rows.field("action").flatten().to_numpy(zero_copy_only=False)
-        receipt["plan"] = (times, actions.reshape(len(times), -1))
+        action = rows.field("action")
+        receipt["plan"] = (
+            times,
+            {
+                field.name: action.field(field.name)
+                .flatten()
+                .to_numpy(zero_copy_only=False)
+                .reshape(len(times), -1)
+                for field in action.type
+            },
+        )
     return receipt
 
 

@@ -1,13 +1,15 @@
-"""Wire messages between the policy node and a model: protocol 3.
+"""Wire messages between the policy node and a model: protocol 4.
 
 Transport is unchanged: one long-lived Unix socket, one JSON object per line,
-one request in flight; arrays live in the shared-memory ring.
+one request in flight; image and state arrays live in the shared-memory ring.
 """
 
 import math
 from dataclasses import dataclass, field
 
-PROTOCOL = 3
+PROTOCOL = 4
+# What the runtime measures for every model alike, in milliseconds.
+TIMING_KEYS = ("input_read_ms", "predict_ms", "total_ms")
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,15 @@ class Card:
     """The parts of the model card the node acts on."""
 
     name: str = "policy"
+    # What the model reads.
+    cameras: tuple | None = None  # None: every camera
+    image_history_dt_ns: tuple = (0,)
+    state_fields: tuple = ("qpos",)
+    state_history_dt_ns: tuple = (0,)
+    state_parts: tuple = (("right", 8), ("left", 8))
+    # What it returns.
+    action_fields: tuple = ("qpos",)
+    action_parts: tuple = (("right", 8), ("left", 8))
     action_hz: float | None = None
     horizon: int | None = None
     # Evenly spaced rows: row 0 lies ``offset`` intervals after the observation.
@@ -23,9 +34,13 @@ class Card:
     dt_ns: tuple | None = None
     origin_lag: float = 0.0
     wants_prior: bool = False
-    wants_timestamp: bool = False
     params: tuple = ()
     raw: dict = field(default_factory=dict, compare=False)
+
+    @property
+    def action_width(self):
+        """Values per row of every action field."""
+        return sum(size for _, size in self.action_parts)
 
 
 @dataclass(frozen=True)
@@ -33,10 +48,45 @@ class Handshake:
     """A ready model's reply to ``{"ping": true}``."""
 
     card: Card
-    input_mode: str
+    zero_copy_input: bool
     shm_slot_count: int
     released: tuple
     raw: dict = field(default_factory=dict, compare=False)
+
+
+def _history(name, values):
+    times = tuple(values) if isinstance(values, list) else ()
+    if (
+        not times
+        or any(type(value) is not int for value in times)
+        or times[-1] != 0
+        or any(b <= a for a, b in zip(times, times[1:]))
+    ):
+        raise RuntimeError(
+            f"Model card {name} must be integer nanoseconds that increase and end at 0"
+        )
+    return times
+
+
+def _names(name, values):
+    names = tuple(values) if isinstance(values, list) else None
+    if (
+        names is None
+        or any(not isinstance(item, str) or not item for item in names)
+        or len(set(names)) != len(names)
+    ):
+        raise RuntimeError(f"Model card {name} must be a list of distinct names")
+    return names
+
+
+def _parts(name, values):
+    try:
+        parts = tuple((str(item["name"]), int(item["size"])) for item in values)
+    except (KeyError, TypeError, ValueError):
+        parts = ()
+    if not parts or any(size < 1 for _, size in parts):
+        raise RuntimeError(f"Model card {name} must list its parts as {{name, size}}")
+    return parts
 
 
 def parse_card(raw):
@@ -45,7 +95,21 @@ def parse_card(raw):
         raise RuntimeError("Policy server handshake has no model card")
     action = raw.get("action") or {}
     observation = raw.get("observation") or {}
+    images = observation.get("images") or {}
+    state = observation.get("state") or {}
     capabilities = raw.get("capabilities") or {}
+
+    cameras = images.get("cameras")
+    if cameras is not None:
+        cameras = _names("observation.images.cameras", cameras)
+    state_fields = _names("observation.state.fields", state.get("fields"))
+    if not state_fields:
+        raise RuntimeError("Model card observation.state.fields must not be empty")
+    action_fields = _names("action.fields", action.get("fields"))
+    if "qpos" not in action_fields:
+        # The executor commands the arms from qpos and from nothing else.
+        raise RuntimeError("Model card action.fields must include qpos")
+
     hz = action.get("hz")
     if hz is not None and not float(hz) > 0:
         raise RuntimeError("Model card action.hz must be positive")
@@ -63,7 +127,9 @@ def parse_card(raw):
         if not dt_ns or any(b <= a for a, b in zip(dt_ns, dt_ns[1:])):
             raise RuntimeError("Model card action.dt_ns must be strictly increasing")
         if horizon is not None and int(horizon) != len(dt_ns):
-            raise RuntimeError("Model card action.horizon differs from the length of action.dt_ns")
+            raise RuntimeError(
+                "Model card action.horizon differs from the length of action.dt_ns"
+            )
         horizon = len(dt_ns)
     elif hz is not None:
         if horizon is None or int(horizon) <= 0:
@@ -71,8 +137,8 @@ def parse_card(raw):
     elif offset:
         raise RuntimeError("Model card action.offset needs action.hz")
     lag = float(action.get("origin_lag") or 0.0)
-    if not 0.0 <= lag <= 1.0:
-        raise RuntimeError("Model card action.origin_lag must be within [0, 1]")
+    if not (math.isfinite(lag) and lag >= 0):
+        raise RuntimeError("Model card action.origin_lag must not be negative")
     wants_prior = bool(capabilities.get("prior"))
     if wants_prior and hz is None and dt_ns is None:
         raise RuntimeError(
@@ -80,13 +146,23 @@ def parse_card(raw):
         )
     return Card(
         name=str(raw.get("name") or "policy"),
+        cameras=cameras,
+        image_history_dt_ns=_history(
+            "observation.images.history_dt_ns", images.get("history_dt_ns")
+        ),
+        state_fields=state_fields,
+        state_history_dt_ns=_history(
+            "observation.state.history_dt_ns", state.get("history_dt_ns")
+        ),
+        state_parts=_parts("observation.state.parts", state.get("parts")),
+        action_fields=action_fields,
+        action_parts=_parts("action.parts", action.get("parts")),
         action_hz=None if hz is None else float(hz),
         horizon=None if horizon is None else int(horizon),
         offset=offset,
         dt_ns=dt_ns,
         origin_lag=lag,
         wants_prior=wants_prior,
-        wants_timestamp=bool(observation.get("timestamp")),
         params=tuple(str(item["name"]) for item in raw.get("params") or ()),
         raw=raw,
     )
@@ -103,9 +179,13 @@ def parse_handshake(reply):
         raise RuntimeError(
             f"Policy server speaks protocol {protocol!r}; this node requires {PROTOCOL}"
         )
+    if type(reply.get("zero_copy_input")) is not bool:
+        raise RuntimeError(
+            "Policy server handshake needs zero_copy_input as true or false"
+        )
     return Handshake(
         card=parse_card(reply.get("card")),
-        input_mode=str(reply["input_mode"]),
+        zero_copy_input=reply["zero_copy_input"],
         shm_slot_count=int(reply["shm_slot_count"]),
         released=tuple(reply.get("released") or ()),
         raw=reply,
@@ -113,11 +193,11 @@ def parse_handshake(reply):
 
 
 def history_dt_ns(timestamps, current_ns, name):
-    """Row times relative to the current frame; rows run oldest to newest, last is current."""
+    """Row times relative to the observation; rows run oldest to newest, last is current."""
     values = [int(value) - int(current_ns) for value in timestamps]
     if not values or values[-1] != 0 or any(b < a for a, b in zip(values, values[1:])):
         raise ValueError(
-            f"Observation {name} must run oldest to newest and end at the current frame"
+            f"Observation {name} rows must run oldest to newest and end at the observation time"
         )
     return values
 
@@ -126,29 +206,37 @@ def build_request(
     *,
     request_id,
     reset,
+    restart,
     prompt,
     observation_ns,
-    history,
-    state_history,
+    images,
+    state,
     store,
-    fields,
-    card,
     prior=None,
-    frozen=0,
     params=None,
     meta=None,
 ):
-    """Assemble one inference request."""
-    obs = {"prompt": prompt}
-    if card.wants_timestamp:
-        obs["t_ns"] = int(observation_ns)
-    obs["history"] = {"dt_ns": history}
-    if state_history is not None:
-        obs["state_history"] = {"dt_ns": state_history}
-    obs["arrays"] = {"store": store, "fields": fields}
-    request = {"id": request_id, "reset": bool(reset), "obs": obs}
+    """Assemble one inference request.
+
+    ``images`` and ``state`` are ``{"dt_ns": [...], "arrays": [...]}``: the
+    time of every row relative to the observation, and where each named array
+    lies in the ring slot ``store`` points at. ``prior`` is
+    ``{"dt_ns", "actions": {field: rows}, "frozen"}``, inline.
+    """
+    request = {
+        "id": request_id,
+        "reset": bool(reset),
+        "restart": bool(restart),
+        "obs": {
+            "prompt": prompt,
+            "t_ns": int(observation_ns),
+            "images": images,
+            "state": state,
+            "store": store,
+        },
+    }
     if prior is not None:
-        request["prior"] = {"actions": prior, "frozen": int(frozen)}
+        request["prior"] = prior
     if params:
         request["params"] = params
     if meta:
@@ -164,3 +252,38 @@ def check_reply(reply, request_id):
         raise RuntimeError(
             f"Policy server replied to request {reply.get('id')!r}, expected {request_id!r}"
         )
+
+
+def reply_actions(reply, card):
+    """Return the reply's actions as ``{field: rows}``, or None when it has none.
+
+    Every field the card declares has to be there, with the same number of
+    rows and the card's width.
+    """
+    actions = reply.get("actions")
+    if actions is None:
+        return None
+    if not isinstance(actions, dict) or set(actions) != set(card.action_fields):
+        raise ValueError(
+            f"Reply actions must have the fields {list(card.action_fields)} of the model card"
+        )
+    rows = len(actions["qpos"])
+    for name, value in actions.items():
+        if (
+            not isinstance(value, list)
+            or not value
+            or len(value) != rows
+            or any(len(row) != card.action_width for row in value)
+        ):
+            raise ValueError(
+                f"Reply actions.{name} must be {rows} rows of {card.action_width} values"
+            )
+    return {name: actions[name] for name in card.action_fields}
+
+
+def reply_timing(reply):
+    """Return the runtime's three timings; a reply has exactly these."""
+    timing = (reply.get("debug") or {}).get("timing")
+    if not isinstance(timing, dict) or set(timing) != set(TIMING_KEYS):
+        raise ValueError(f"Reply debug.timing must have exactly {list(TIMING_KEYS)}")
+    return {key: float(timing[key]) for key in TIMING_KEYS}

@@ -17,15 +17,15 @@ def test_defaults_and_values():
     settings = load(socket="/dev/shm/x.socket", infer_hz=5, takeover_mode="immediate")
     assert settings.socket == "/dev/shm/x.socket" and settings.infer_hz == 5.0
     assert settings.inference_mode == "async" and settings.action_window_size is None
-    assert settings.start_timeout_sec == 600 and settings.time_scale == 1.0
+    assert settings.start_timeout_sec == 600 and settings.playback_rate == 1.0
     assert (
         settings.takeover_margin_ms,
-        settings.rtc_max_lateness_ms,
-        settings.observation_latency_ms,
-    ) == (10, 0, 0)
-    assert (
-        settings.takeover_mode == "immediate" and settings.loop_timing_log_every == 20
-    )
+        settings.rtc_takeover_tolerance_ms,
+        settings.rtc_manual_frozen_ms,
+        settings.observation_delay_ms,
+    ) == (10, 0, None, 0)
+    assert settings.takeover_mode == "immediate"
+    assert (settings.request_log_every, settings.transport_log_every) == (1, 20)
 
 
 @pytest.mark.parametrize(
@@ -38,9 +38,15 @@ def test_defaults_and_values():
         {"socket": "s", "action_skip_ms": -1},
         {"socket": "s", "takeover_mode": "timed"},
         {"socket": "s", "infer_hz": 0},
-        {"socket": "s", "takeover_mode": "later"},
         {"socket": "s", "inference_mode": "stop-and-go", "action_skip_ms": 100},
-        {"socket": "s", "time_scale": 0},
+        {"socket": "s", "playback_rate": 0},
+        {"socket": "s", "rtc_manual_frozen_ms": -1},
+        # The prompt comes with every observation; the node keeps none of its own.
+        {"socket": "s", "prompt": "pick up the cup"},
+        # Names this node no longer reads.
+        {"socket": "s", "time_scale": 2.0},
+        {"socket": "s", "rtc_max_lateness_ms": 40},
+        {"socket": "s", "reset_gap": 5},
     ],
 )
 def test_invalid_settings_stop_startup(values):

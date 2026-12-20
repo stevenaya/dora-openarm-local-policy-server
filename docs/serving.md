@@ -3,15 +3,15 @@
 The node owns everything about execution: when the model is reset, when a new
 chunk takes over, which rows are handed to the executor, what the model is shown
 of the trajectory already being executed, chunk IDs and the record of each
-request. The model only predicts: it returns its full chunk of absolute joint positions.
+request. The model only predicts: it returns its full chunk of actions.
 
 | File | Role |
 | --- | --- |
 | `config.py` | settings, read once from the `POLICY_NODE` JSON variable |
-| `protocol.py` | handshake, model card, request and reply layout (protocol 3) |
-| `timing.py` | delay estimate, the stitched executor trajectory, row times |
-| `session.py` | reset, takeover, prior and window decisions; the record |
-| `execution.py` | executor feedback and fresh-observation gates |
+| `protocol.py` | handshake, model card, request and reply layout (protocol 4) |
+| `timing.py` | delay estimate, the executor's running plan, row times |
+| `session.py` | reset, restart, takeover, prior and window decisions; the record |
+| `execution.py` | executor receipts and the gate that waits for them |
 | `shm_ring.py` | observation arrays in a shared-memory ring |
 | `main.py` | Dora inputs/outputs and the socket loop |
 | `fake_model.py` | a stand-in model for running the node without a real one |
@@ -29,17 +29,19 @@ variables and no command-line options.
 | `start_timeout_sec` | 600 | how long to wait for the model to become ready |
 | `inference_mode` | `async` | `async` or `stop-and-go` |
 | `infer_hz` | 10 | upper bound on request rate |
-| `prompt` | `""` | used when the observation carries no prompt |
-| `time_scale` | 1.0 | execution interval = model interval × this |
+| `playback_rate` | 1.0 | how fast the model's rows are played: 1 as the model timed them, 0.5 at half speed (interval between rows = model interval / this) |
 | `takeover_mode` | `aligned` | `aligned`: every row at its own time; `immediate`: played from arrival |
 | `takeover_margin_ms` | 10 | added to the delay estimate for the expected takeover |
-| `rtc_max_lateness_ms` | 0 | models with a prior only: a chunk taking over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
-| `observation_latency_ms` | 0 | how much older than its timestamp the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
+| `rtc_takeover_tolerance_ms` | 0 | models with a prior, `aligned` only: a chunk the executor would take over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
+| `rtc_manual_frozen_ms` | null | models with a prior, `async` only: take the chunk to take over this long after the time its rows count from, instead of estimating that from the measured delay |
+| `observation_delay_ms` | 0 | how much older than its timestamp the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
 | `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
 | `action_window_size` | null | rows to execute; null = the rest of the chunk |
-| `reset_gap` | 1.0 | seconds without inference after which the model is reset; null = never |
-| `timing_log_every` | 1 | per-chunk console line; 0 = silent |
-| `loop_timing_log_every` | 20 | transport timing line; 0 = silent |
+| `request_log_every` | 1 | console line for every Nth request; 0 = silent |
+| `transport_log_every` | 20 | transport timing line for every Nth observation; 0 = silent |
+
+The node has no prompt of its own: the prompt comes with each observation and
+is sent as it is (empty when the observation has none).
 
 ## Connection and handshake
 
@@ -50,19 +52,45 @@ or replay. Images and state travel only through the shared-memory ring.
 The node sends `{"ping": true}` and waits for
 
 ```json
-{"ready": true, "protocol": 3, "card": {...}, "input_mode": "copy", "shm_slot_count": 3}
+{"ready": true, "protocol": 4, "card": {...}, "zero_copy_input": false,
+ "shm_slot_count": 3, "released": []}
 ```
 
 Any other protocol number, a missing card, or `ready` other than true stops the
-node with an error status. Once ready, the node publishes the `ready` status with
-the card as JSON text in the metadata key `model_card`, for whoever records the
-run; the node itself writes no file.
+node with an error status. Once ready, the node
 
-From the card the node reads the `action` group, `capabilities.prior`,
-`observation.timestamp` and the `params` list.
+1. publishes `observer_config`, which tells the observer what the model reads
+   (see [Observation](#observation)), and
+2. publishes the `ready` status with the card as JSON text in the metadata key
+   `model_card`, for whoever records the run. The node itself writes no file.
 
-The `action` group says when each row of a prediction is meant to be executed,
-counted from the observation the model was given. It takes one of three forms:
+### Model card
+
+```json
+{"protocol": 4, "name": "…", "version": null, "checkpoint": null,
+ "observation": {
+   "images": {"cameras": ["camera_ceiling"], "history_dt_ns": [-100000000, 0], "size": [224, 224]},
+   "state": {"fields": ["qpos"], "history_dt_ns": [0],
+             "parts": [{"name": "right", "size": 8}, {"name": "left", "size": 8}]}},
+ "action": {"fields": ["qpos"],
+            "parts": [{"name": "right", "size": 8}, {"name": "left", "size": 8}],
+            "horizon": 48, "hz": 30.0, "offset": 0.0, "dt_ns": null, "origin_lag": 0.0},
+ "params": [],
+ "capabilities": {"prior": false}}
+```
+
+- `observation.images.cameras`: the cameras the model reads; null = every camera.
+  `history_dt_ns` (here and for the state): the times of the rows the model
+  wants, relative to the observation, increasing and ending at 0.
+- `observation.state.fields`: the state fields the model reads, by the arm's own
+  names (`qpos`, `qvel`, …). `parts` says what a state vector is made of; the
+  node checks it, and `action.parts`, against what the observation reports.
+- `action.fields` must include `qpos`: the executor commands the arms from it.
+  Every field has the width of `action.parts`.
+
+The rest of the `action` group says when each row of a prediction is meant to be
+executed, counted from the observation the model was given. It takes one of
+three forms:
 
 | Form | Card entries | Row `i` lies at |
 | --- | --- | --- |
@@ -77,48 +105,72 @@ also predicts rows before the observation. `horizon` is required with `hz`; with
 one of the first two forms, because the prior is sampled at those times before
 the model answers. `origin_lag` is described under [Takeover](#takeover).
 
+## Observation
+
+The observer sends nothing until it has the node's `observer_config`: one Arrow
+row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns}`
+taken from the card. Each observation is then one row with two tables,
+`images` (`timestamp_ns`, one fixed-shape tensor column per camera,
+`source_timestamp_ns`) and `states` (`timestamp_ns`, `state` with the arm's
+fields, `source_timestamp_ns`), each with its own history. The node copies every
+camera sent and the state fields the card lists into one ring slot.
+
 ## Request
 
 ```json
-{"id": "…", "reset": false,
- "obs": {"prompt": "…", "t_ns": 0,
-         "history": {"dt_ns": [-66666666, -33333333, 0]},
-         "state_history": {"dt_ns": [0]},
-         "arrays": {"store": {"path": "…", "ring_size": 0, "slot_count": 3, "slot_size": 0,
-                              "slot": 0, "sequence": 1, "payload_size": 0},
-                    "fields": [{"name": "position", "dtype": "<f4", "shape": [3, 16], "offset": 0}]}},
- "prior": {"actions": [[…]], "frozen": 3},
- "params": {},
+{"id": "…", "reset": false, "restart": false,
+ "obs": {"prompt": "…", "t_ns": 1700000000000000000,
+         "images": {"dt_ns": [-100000000, 0],
+                    "arrays": [{"name": "camera_ceiling", "dtype": "|u1", "shape": [2, 224, 224, 3], "offset": 0}]},
+         "state": {"dt_ns": [0],
+                   "arrays": [{"name": "qpos", "dtype": "<f4", "shape": [1, 16], "offset": 301056}]},
+         "store": {"path": "…", "ring_size": 0, "slot_count": 3, "slot_size": 0,
+                   "slot": 0, "sequence": 1, "payload_size": 0}},
+ "prior": {"dt_ns": [0, 33333333], "actions": {"qpos": [[…], […]]}, "frozen": 3},
  "meta": {"episode": 3, "attempt": "…"}}
 ```
 
-- `obs.t_ns` only when the card sets `observation.timestamp`; `state_history`
-  only when the observation has one; `prior` only when the card sets
-  `capabilities.prior` and a prior exists; `params` only for names the card lists
-  that are present in the observation metadata; `meta` is for logs — a model must
-  not depend on it.
-- History rows run oldest to newest and `dt_ns` ends at 0.
-- `prior.actions` is the trajectory the executor is following, resampled from
-  row 0's time at the execution interval. Only rows the executor's plan actually
-  covers are sent, so it can be shorter than the horizon. `prior.frozen` rows will
-  already have been executed when the new chunk takes over.
-- Action columns: right arm 7, right gripper 1, left arm 7, left gripper 1.
+- `reset`: a new episode; the model forgets what it has seen. `restart`: the arm
+  is at rest and this chunk will be played from its first row; never sent with a
+  prior. A model that keeps something from request to request (the observations
+  behind `origin_lag`, a cache of its last chunk) starts again from this one.
+- `obs.t_ns` is the observation time. `dt_ns` of `images` and `state` are the
+  times of their rows relative to it, oldest first, ending at 0.
+- `prior` only when the card sets `capabilities.prior` and a plan is running. It
+  is the trajectory the executor is following, read at the times the new
+  chunk's rows will have (`dt_ns`, relative to the observation), with every
+  action field. Only times the plan covers are sent, so it can be shorter than
+  the horizon. `frozen` counts rows of the model's chunk: that many will already
+  have been executed when it takes over. It can exceed the rows of the prior.
+- `params` is part of the protocol for per-request model parameters; the node
+  sends none yet. `meta` is for logs — a model must not depend on it.
 
 ## Reply
 
 ```json
-{"id": "…", "actions": [[…]], "dt_ns": [0, 33333333], "released": [1],
- "debug": {"timing": {}, "log": {}}}
+{"id": "…", "actions": {"qpos": [[…]]}, "dt_ns": [0, 33333333],
+ "policy_now_ns": 1700000000000000000, "released": [1],
+ "debug": {"timing": {"input_read_ms": 0.4, "predict_ms": 31.0, "total_ms": 31.9},
+           "log": {}}}
 ```
 
-`actions` may be empty (no action this time). `dt_ns` is optional: one integer
-per row, strictly increasing, in nanoseconds after the observation. It is for a
-model that predicts its row times; when present it replaces the card's timing for
-this reply. Without it the reply must have exactly the rows the card declares. `released` lists the ring sequences the
-model no longer needs; it is honoured even when the actions are discarded or the
-reply is an error. An error reply is `{"error": "text"}` with optional `id` and
-`released`; the node stops with that text as its status. There is no inference
-timeout.
+- `actions`: every field of the card, the same number of rows each; null when
+  the model has nothing to execute this time.
+- `dt_ns` is optional: one integer per row, strictly increasing, in nanoseconds
+  after the observation. It is for a model that predicts its row times; when
+  present it replaces the card's timing for this reply. Without it the reply
+  must have exactly the rows the card declares.
+- `policy_now_ns`: the observation time the model took as "now" for these
+  actions. A model whose card declares `origin_lag` must give it with every
+  reply that has actions; others may leave it out.
+- `released` lists the ring sequences the model no longer needs; it is honoured
+  even when the actions are discarded or the reply is an error.
+- `debug.timing` has exactly these three numbers, measured by the model-side
+  runtime for every model alike. Whatever a model measures or wants to note
+  itself goes into `debug.log`.
+
+An error reply is `{"error": "text"}` with optional `id` and `released`; the
+node stops with that text as its status. There is no inference timeout.
 
 ## Scheduling
 
@@ -128,28 +180,49 @@ so slow models do not cause catch-up bursts.
 
 Start and a change of the running task's attempt id advance a local generation.
 An observation id that goes back within an episode is only warned about; every
-request's record keeps the id. Stop/Intervene disable output. Replies from older generations are
-discarded before any row is selected. Publication and the generation check share
-one lock. An in-flight model call is not cancelled.
+request's record keeps the id. Stop/Intervene disable output. Replies from older
+generations are discarded before any row is selected. Publication and the
+generation check share one lock. An in-flight model call is not cancelled.
 
-`reset: true` is sent on a new generation or after `reset_gap` idle seconds (not
-in stop-and-go): the two things the model cannot see for itself. It is repeated
-until a reply has been accepted. A prompt change is not signalled. The prompt is
-in every request, so a model whose state depends on it compares the prompts
-itself; execution continues across the change, prior included.
+`reset: true` is sent on a new generation and repeated until a reply has been
+accepted. A prompt change is not signalled. The prompt is in every request, so a
+model whose state depends on it compares the prompts itself; execution continues
+across the change, prior included.
 
 ## Takeover
 
-Row `i` of a chunk belongs at `origin + time_scale × offset i`, where the offsets
-are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or `dt_ns[i]`). The
-origin is the observation time, moved back by `origin_lag × (time since the
-previous observation)` when the card declares a lag, and by `observation_latency_ms`.
+Row `i` of a chunk belongs at `origin + offset i / playback_rate`, where the
+offsets are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or
+`dt_ns[i]`). The origin is the observation time moved back by
+`observation_delay_ms`. For a model whose card declares `origin_lag` it is the
+observation time of the request that many requests back instead (a fraction
+lies between two of them, linear in time; the count starts again at a restart).
 
 Rows meant for before the origin are never handed over: their time had passed
 before the model was asked.
 
-The same steps apply to every chunk that is not a restart, whether or not the
-model takes a prior:
+**The arm at rest.** The node keeps one fact about the executor: whether a plan
+is running or the arm is at rest, and since when. It is at rest before the
+episode's first plan and from the time a `completed` receipt reports the newest
+plan played to its end; an `adopted` receipt means a plan is running.
+
+- At rest, the next chunk is a *restart*: `restart: true` for the model, no
+  prior, played from its first row on arrival, marked `reset: true` for the
+  executor. It is asked for from the first observation taken (after
+  `observation_delay_ms`) later than the arm came to rest; earlier ones are
+  passed over. When the reply gives `policy_now_ns`, that time has to be after
+  the arm came to rest as well, otherwise the chunk is not executed and the next
+  observation restarts again. This is the first chunk of an episode, the chunk
+  after a plan that ran out, and every chunk in stop-and-go.
+- While a plan is running, stop-and-go asks nothing, and asynchronous inference
+  asks for chunks that take over the plan as described below — or asks nothing
+  and waits for the plan to end.
+
+A restart is repeated until the executor has adopted a chunk, and the next
+request always waits for the executor's receipt of a restart chunk.
+
+**Taking over a running plan.** The same steps apply whether or not the model
+takes a prior:
 
 1. *Expected takeover* = `send time + delay estimate + takeover_margin_ms`, rounded
    up to the executor's next command. An executor with a control rate commands
@@ -157,69 +230,50 @@ model takes a prior:
    on a grid point; the node reads the period from `control_period_ns` in the
    receipts. The margin therefore only has to cover how much the delay varies.
    It is a prediction of when the executor will start the chunk, not an
-   appointment.
-2. *Skip*: the rows executed less than `action_skip_ms` after the observation
-   the model was given are not handed over (compared to the microsecond, so
-   100 ms is exactly three rows at 30 Hz with `action.offset` 0). It is counted
-   from the origin, so `origin_lag` and `observation_latency_ms` do not change which
-   rows these are; it is execution time, so with `time_scale` 2 the same 100 ms
-   covers half as many rows.
+   appointment. With `rtc_manual_frozen_ms` it is `origin + that value` instead.
+2. *Skip*: the rows executed less than `action_skip_ms` after the origin are not
+   handed over (compared to the microsecond, so 100 ms is exactly three rows at
+   30 Hz with `action.offset` 0). It is execution time, so with `playback_rate`
+   0.5 the same 100 ms covers half as many rows.
 3. `frozen` = the number of rows that are skipped or lie before the expected
-   takeover, whichever is more.
-   A model that asks for a prior is told this number; it is the first row the
-   executor can still act on.
-4. The chunk goes to the executor from the first row not skipped, every row with its
-   own time. The executor takes over when the chunk arrives, or at the first
-   handed-over row's time when that is still ahead, and skips rows already past.
-5. The executor is also given `takeover_deadline_ns` and rejects a chunk it
-   would take over later than that. The deadline is the end of the running
-   plan: a chunk taken over after it would start from a pose the arm has left
-   behind. For a model with a prior it is in addition no later than
-   `max(expected takeover, first handed-over row) + rtc_max_lateness_ms`,
+   takeover, whichever is more. A model that asks for a prior is told this
+   number; it is the first row the executor can still act on.
+4. With `takeover_mode: aligned` the chunk goes to the executor from the first
+   row not skipped, every row with its own time. The executor takes over when
+   the chunk arrives, or at the first handed-over row's time when that is still
+   ahead, and skips rows already past. With `immediate` the rows after the
+   skipped ones are played from arrival.
+5. An aligned chunk also carries `takeover_deadline_ns`; the executor rejects a
+   chunk it would take over later than that. The deadline is the end of the
+   running plan: a chunk taken over after it would start from a pose the arm has
+   left behind. For a model with a prior it is in addition no later than
+   `max(expected takeover, first handed-over row) + rtc_takeover_tolerance_ms`,
    because the rows after the frozen ones are not tied to the old plan.
-   `rtc_max_lateness_ms: null` removes this second limit.
+   `rtc_takeover_tolerance_ms: null` removes this second limit. An immediate
+   chunk has no deadline.
 
-**When a chunk cannot be in time.** If the expected takeover is not before the
-end of the running plan, or (with a prior) every row would be frozen, the node
-sends no request for that observation. It waits until the executor reports the
-plan `completed`; the first observation newer than that receipt then gets a
-restart chunk, computed with the arm at rest. A chunk the executor rejects is
-handled the same way once the plan has ended. With an inference delay longer
-than what is left of each plan the node therefore runs like stop-and-go.
+**When nothing is asked.** For an observation taken while a plan runs, the node
+sends no request when
 
-Arriving early changes nothing for a model that keeps its frozen rows: up to the
-expected takeover the new chunk is the trajectory already being executed.
+- the model takes a prior and there is no delay estimate yet (and no
+  `rtc_manual_frozen_ms`): *no delay estimate yet*;
+- the expected takeover is not before the end of the running plan: *a new chunk
+  could not arrive before its end*;
+- with a prior, every row would be frozen or the plan has ended before row 0:
+  *every row of a new chunk would be frozen*.
+
+It then waits until the executor reports the plan `completed` and restarts from
+rest. A chunk the executor rejects is handled the same way once the plan has
+ended. With an inference delay longer than what is left of each plan the node
+therefore runs like stop-and-go.
 
 `action_window_size` counts from the row in force at the expected takeover (from
-the first handed-over row when there is no delay estimate yet), so the rows that
-are past on arrival do not shorten what is left to execute.
-
-With `takeover_mode: immediate` (always in stop-and-go) the skipped rows are
-dropped and the rest is played from the first row on arrival; `frozen` is the
-number of skipped rows and there is no deadline. A model with a prior cannot be
-run this way asynchronously: the node stops at startup.
+the first handed-over row when no takeover is expected), so the rows that are
+past on arrival do not shorten what is left to execute.
 
 The delay sample for a chunk is *executor received − node sent* (node received −
 node sent when nothing was handed over). The estimate is the first sample, then
-`0.9 × old + 0.1 × new`; after a change of `params` the next sample replaces it.
-
-**The arm at rest.** The node keeps one fact about the executor: whether a plan
-is running or the arm is at rest, and since when. It is at rest before the
-episode's first plan and from the time a `completed` receipt reports the
-newest plan played to its end; an `adopted` receipt means a plan is running.
-
-- At rest, the next chunk is a *restart*: no prior, played from its first row
-  on arrival, marked `reset: true` for the executor. It is computed from the
-  first observation taken after the arm came to rest; earlier ones are passed
-  over. This is the first chunk of an episode, the chunk after a plan that ran
-  out, and every chunk in stop-and-go.
-- While a plan is running, stop-and-go asks nothing, and asynchronous inference
-  asks for chunks that take over the plan as described above.
-
-The only restart sent while a plan is running is for a model with a prior when
-there is no delay estimate yet. A restart is repeated until the executor has
-adopted a chunk, and the next request always waits for the executor's receipt
-of a restart chunk.
+`0.9 × old + 0.1 × new`.
 
 What the executor is sent, by setting:
 
@@ -228,6 +282,7 @@ What the executor is sent, by setting:
 | `async` | `aligned` | no | absolute row times, deadline |
 | `async` | `aligned` | yes | absolute row times, deadline, `prior_chunk_id` |
 | `async` | `immediate` | no | row times from 0 |
+| `async` | `immediate` | yes | row times from 0, `prior_chunk_id` |
 | `stop-and-go` | any | any | row times from 0, `reset: true` |
 
 A restart chunk is of the last kind whatever the settings.
@@ -235,8 +290,9 @@ A restart chunk is of the last kind whatever the settings.
 ## Executor contract
 
 `actions` output: an Arrow struct array, one row per handed-over action:
-`timestamp_ns` (int64; starting at 0 = play from arrival) and `action`
-(`list<float32>`). The metadata labels the chunk as a whole:
+`timestamp_ns` (int64; starting at 0 = play from arrival) and `action`, a struct
+with one `list<float32>` per action field of the card. The metadata labels the
+chunk as a whole:
 
 | Metadata | Meaning |
 | --- | --- |
@@ -250,77 +306,74 @@ Nothing else of the observation metadata is passed on.
 
 `receipt` input: the executor publishes one receipt per chunk event (`chunk_id`,
 `status`, `timestamp_ns`, `received_timestamp_ns`, `control_period_ns` when the
-executor has a control rate, and for an adoption the `plan`: its rows of
-`{timestamp_ns, action}`, like the rows the node sends). The node stitches the adopted
-plans into one trajectory for the prior, takes its delay samples from the
-`adopted` and `rejected` receipts, and learns from `completed` that the plan
-has been played to its end. A receipt whose `episode_attempt_id` is not
-the node's current one is ignored.
+executor has a control rate, and for an adoption the `plan`: rows of
+`{timestamp_ns, action}`, like the rows the node sends). The plan of an adoption
+is one trajectory: what the previous plan commanded before the takeover,
+followed by the new plan; the receipt's `timestamp_ns` is where the new one
+starts. The node keeps only the newest adopted plan and reads the prior from it;
+it stitches nothing together. It takes its delay samples from the `adopted` and
+`rejected` receipts, and learns from `completed` that the plan has been played
+to its end. A receipt whose `episode_attempt_id` is not the node's current one
+is ignored.
 
 When the model takes a prior, and after every restart chunk, the next request
-waits for the previous chunk's receipt (`adopted` or `rejected`). Stop-and-go then asks
-again only once the plan is `completed`, from an observation newer than that
-receipt's `timestamp_ns`. No timeout switches modes.
+waits for the previous chunk's receipt (`adopted` or `rejected`). No timeout
+switches modes.
 
 ## Shared-memory ring
 
-Slot count and input mode come from the handshake. Pending, in-flight and
-model-retained slots are protected; a slot is reused only after its sequence was
-listed in `released`. Sequence numbers count writes. Payload capacity is fixed by
-the first observation.
-
-An optional `state_history` field (`list<list<float32>>`, present only in the
-current row) is packed once as its own array; `state_history_delta_indices`,
-`state_history_hz` and `state_history_timestamps` must accompany it.
+The slot count comes from the handshake. Pending, in-flight and model-retained
+slots are protected; a slot is reused only after its sequence was listed in
+`released`. Sequence numbers count writes. Payload capacity is fixed by the
+first observation.
 
 ## Recording
 
-The node writes no file. For every accepted reply, empty ones included, it
-publishes one struct on the `record` output after the chunk went to the executor;
-the recorder stores it as one row of `tables/policy_requests.parquet`. A reply
-discarded as stale (Start, Stop or a task change arrived meanwhile) leaves no
-record. The message metadata carries the observation's `episode_attempt_id`.
+The node writes no file. For every accepted reply, those without actions
+included, it publishes one struct on the `record` output after the chunk went to
+the executor; the recorder stores it as one row of
+`tables/policy_requests.parquet`. A reply discarded as stale (Start, Stop or a
+task change arrived meanwhile) leaves no record. The message metadata carries
+the observation's `episode_attempt_id`.
 
 One more kind of row has no reply behind it: when the node starts to wait for
 the running plan to end, the first observation it sends no request for is
-recorded with `no_request_reason` and no `chunk_id`. Count requests by the rows
-that have a `chunk_id`.
+recorded with `decision.no_request_reason` and a null `reply`. Later
+observations of the same wait are not recorded. Count requests by the rows that
+have a `reply`.
 
-The struct has a fixed Arrow type (`session.RECORD_TYPE`); a value that does not
-apply is null.
+The struct's Arrow type is made from the card (`session.record_type(card)`):
+the `action` structs have the card's action fields. A value that does not apply
+is null.
 
-| Column | Type | Meaning |
-| --- | --- | --- |
-| `chunk_id` | string | the request id |
-| `sent_timestamp_ns` | int64 | when the node sent the request |
-| `received_timestamp_ns` | int64 | when the node had the reply |
-| `prompt` | string | task text sent to the model |
-| `observation_timestamp_ns` | int64 | when the observer assembled the observation |
-| `observation_id` | int64 | the observer's count of the newest row in the observation; it rises from Start to Stop |
-| `history_dt_ns` | list of int64 | `obs.history.dt_ns` as sent |
-| `state_history_dt_ns` | list of int64 | `obs.state_history.dt_ns` as sent, if any |
-| `source_timestamps` | string | the observer's JSON text: source time of every camera frame and arm sample of each history row |
-| `state_history_source_timestamps` | string | the same for the state history |
-| `params` | string | JSON of the `params` sent |
-| `prior` | list of list of float64 | `prior.actions` as sent; null without a prior |
-| `frozen` | int64 | `prior.frozen` |
-| `reset_reason` | string | why `reset` was sent (`request`, `idle`); null when it was not |
-| `no_request_reason` | string | set only on a row without `chunk_id`: the first observation of a wait, for which no request was sent. `observation_timestamp_ns`, `observation_id`, `sent_timestamp_ns` (when it was decided), `delay_estimate_ns`, `expected_takeover_timestamp_ns` and, when rows were counted, `frozen` hold what the decision was made from; the rest is null. Later observations of the same wait are not recorded |
-| `restart_reason` | string | why the chunk was a restart; null when it was not. After a wait it names the cause: `plan ended (waited: a new chunk could not arrive before its end)` or `plan ended (waited: every row of a new chunk would be frozen)`; plain `plan ended` when the plan ran out without the node having held a request back (for example after a rejected chunk) |
-| `takeover_mode` | string | mode used for this chunk (`immediate` for a restart) |
-| `expected_takeover_timestamp_ns` | int64 | send time + delay estimate + margin, rounded up to the executor's command grid; null for a restart, in `immediate` mode or without an estimate |
-| `takeover_deadline_ns` | int64 | what the executor was given; null for a restart, in `immediate` mode or before any plan was adopted |
-| `delay_estimate_ns` | float64 | the estimate used for this request |
-| `prior_chunk_id` | string | plan the prior was sampled from |
-| `actions` | list of list of float64 | the model's full reply |
-| `action_timestamps_ns` | list of int64 | when each row of `actions` is meant to be executed; always absolute |
-| `window_start` | int64 | first row handed to the executor |
-| `window_rows` | int64 | number of rows handed to the executor |
-| `model_log` | string | JSON of the model's `debug.log` |
-| `timing` | string | JSON of the model's `debug.timing` |
+| Column | Field | Type | Meaning |
+| --- | --- | --- | --- |
+| `observation` | `id` | int64 | the observer's count; it rises from Start to Stop |
+| | `timestamp_ns` | int64 | when the observer assembled the observation |
+| | `prompt` | string | task text sent to the model |
+| | `image_source_timestamps` | string | JSON `{camera: [ns per image row]}`: the source time of every frame shown |
+| | `state_source_timestamps` | string | JSON `{arm: [ns per state row]}` |
+| `prior` | `chunk_id` | string | the plan the prior was read from |
+| | `frozen` | int64 | `prior.frozen` as sent |
+| | `actions` | list of `{timestamp_ns, action{…}}` | the prior as sent, with absolute times; the whole column is null without a prior |
+| `timing` | `observation_received_ns` | int64 | when the observation reached the node |
+| | `sent_ns` | int64 | when the node sent the request; null on a wait row |
+| | `received_ns` | int64 | when the node had the reply |
+| | `delay_estimate_ns` | float64 | the estimate used for this request |
+| | `expected_takeover_ns` | int64 | null for a restart, and when no takeover was expected |
+| | `policy` | `{input_read_ms, predict_ms, total_ms}` | the reply's `debug.timing` |
+| `decision` | `restart` | bool | the request was a restart |
+| | `no_request_reason` | string | set on a wait row only |
+| | `discard_reason` | string | why a reply's actions were not executed: `the reply has no actions`, `policy_now_ns is not after the end of the previous plan` |
+| `reply` | `chunk_id` | string | the request id |
+| | `policy_now_ns` | int64 | as the model gave it |
+| | `window_start` | int64 | first row handed to the executor; null when discarded |
+| | `window_rows` | int64 | number of rows handed to the executor |
+| | `actions` | list of `{timestamp_ns, action{…}}` | the model's full reply; each row with the time it is meant for, always absolute |
+| `policy_log` | | string | JSON of the model's `debug.log` |
 
-The rows handed to the executor are `actions[window_start : window_start +
-window_rows]`, with the matching entries of `action_timestamps_ns`; in
-`immediate` mode the executor is given those times counted from the first
-handed-over row instead, and plays from arrival. Executor receipts are recorded separately, from the
-executor's own output; join on `chunk_id`.
+The rows handed to the executor are `reply.actions[window_start : window_start +
+window_rows]`; in `immediate` mode the executor is given their times counted
+from the first handed-over row instead, and plays from arrival. Executor
+receipts are recorded separately, from the executor's own output; join on
+`chunk_id`.

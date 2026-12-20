@@ -1,70 +1,138 @@
-"""Caller-owned execution state: resets, takeover timing, the prior, windows and the record.
+"""Caller-owned execution state: episodes, restarts, takeover timing, the prior and the record.
 
 The model only predicts. When a new chunk takes over, which of its rows are
 handed to the executor, and what the model is shown of the trajectory already
 being executed are all decided here.
 """
 
+from collections import deque
 from dataclasses import dataclass
 import json
 import logging
+import math
 import time
 import uuid
 
-import numpy as np
 import pyarrow as pa
 
 from . import protocol, timing
 
 LOGGER = logging.getLogger(__name__)
 
-_ROWS = pa.list_(pa.list_(pa.float64()))
-_TIMES = pa.list_(pa.int64())
-# One row of the recorder's policy_requests table: what the model was shown,
-# what the node decided, and what came back. Fixed types, so a column never
-# changes type between requests. Free-form values are JSON text.
-# A row without a chunk_id is the start of a wait: the first observation for
-# which no request was sent, with the numbers behind that decision.
-RECORD_TYPE = pa.struct(
-    [
-        ("chunk_id", pa.string()),
-        ("sent_timestamp_ns", pa.int64()),
-        ("received_timestamp_ns", pa.int64()),
-        # What the model was shown.
-        ("prompt", pa.string()),
-        ("observation_timestamp_ns", pa.int64()),
-        # The observer's own count; filled in by the node loop.
-        ("observation_id", pa.int64()),
-        ("history_dt_ns", _TIMES),
-        ("state_history_dt_ns", _TIMES),
-        ("source_timestamps", pa.string()),
-        ("state_history_source_timestamps", pa.string()),
-        ("params", pa.string()),
-        ("prior", _ROWS),
-        ("frozen", pa.int64()),
-        ("reset_reason", pa.string()),
-        # What the node decided.
-        ("restart_reason", pa.string()),
-        ("no_request_reason", pa.string()),
-        ("takeover_mode", pa.string()),
-        ("expected_takeover_timestamp_ns", pa.int64()),
-        ("takeover_deadline_ns", pa.int64()),
-        ("delay_estimate_ns", pa.float64()),
-        ("prior_chunk_id", pa.string()),
-        # What came back and what was handed to the executor.
-        ("actions", _ROWS),
-        ("action_timestamps_ns", _TIMES),
-        ("window_start", pa.int64()),
-        ("window_rows", pa.int64()),
-        ("model_log", pa.string()),
-        ("timing", pa.string()),
-    ]
-)
 # A row this close before the skip boundary counts as on it.
 _SKIP_SLACK_NS = 1_000
 # What the executor reads from a chunk; nothing else of the observation
 # metadata is passed downstream.
 _EXECUTOR_METADATA = ("episode_attempt_id",)
+
+
+def record_type(card):
+    """One row of the recorder's policy_requests table, for this model's action fields.
+
+    What the model was shown, what the node decided and what came back, each
+    in its own struct. Fixed types, so a column never changes type between
+    requests. A row whose ``reply`` is null is the start of a wait: the first
+    observation for which no request was sent.
+    """
+    actions = pa.list_(
+        pa.struct(
+            [
+                ("timestamp_ns", pa.int64()),
+                (
+                    "action",
+                    pa.struct(
+                        [(name, pa.list_(pa.float32())) for name in card.action_fields]
+                    ),
+                ),
+            ]
+        )
+    )
+    return pa.struct(
+        [
+            (
+                "observation",
+                pa.struct(
+                    [
+                        # The observer's own count.
+                        ("id", pa.int64()),
+                        ("timestamp_ns", pa.int64()),
+                        ("prompt", pa.string()),
+                        # JSON text: {camera: [ns per image row]}, {arm: [ns per state row]}.
+                        ("image_source_timestamps", pa.string()),
+                        ("state_source_timestamps", pa.string()),
+                    ]
+                ),
+            ),
+            # What the model was shown of the running plan; null without a prior.
+            (
+                "prior",
+                pa.struct(
+                    [
+                        ("chunk_id", pa.string()),
+                        ("frozen", pa.int64()),
+                        ("actions", actions),
+                    ]
+                ),
+            ),
+            (
+                "timing",
+                pa.struct(
+                    [
+                        ("observation_received_ns", pa.int64()),
+                        ("sent_ns", pa.int64()),
+                        ("received_ns", pa.int64()),
+                        # What the node expected when it sent the request.
+                        ("delay_estimate_ns", pa.float64()),
+                        ("expected_takeover_ns", pa.int64()),
+                        # Measured on the model's side, in milliseconds.
+                        (
+                            "policy",
+                            pa.struct(
+                                [(key, pa.float64()) for key in protocol.TIMING_KEYS]
+                            ),
+                        ),
+                    ]
+                ),
+            ),
+            (
+                "decision",
+                pa.struct(
+                    [
+                        ("restart", pa.bool_()),
+                        ("no_request_reason", pa.string()),
+                        ("discard_reason", pa.string()),
+                    ]
+                ),
+            ),
+            # Null when no request was sent. ``actions`` is the whole reply;
+            # the window says which of its rows went to the executor.
+            (
+                "reply",
+                pa.struct(
+                    [
+                        ("chunk_id", pa.string()),
+                        ("policy_now_ns", pa.int64()),
+                        ("window_start", pa.int64()),
+                        ("window_rows", pa.int64()),
+                        ("actions", actions),
+                    ]
+                ),
+            ),
+            # Whatever the model logged, as JSON text.
+            ("policy_log", pa.string()),
+        ]
+    )
+
+
+def _action_rows(times_ns, values):
+    """Rows of ``{timestamp_ns, action: {field: values}}`` for the record."""
+    return [
+        {
+            "timestamp_ns": int(when),
+            "action": {name: list(rows[index]) for name, rows in values.items()},
+        }
+        for index, when in enumerate(times_ns)
+    ]
 
 
 @dataclass
@@ -74,26 +142,24 @@ class RequestContext:
     wire: dict
     request_id: str
     metadata: dict
-    prompt: str
     reset: bool
-    reset_reason: str | None
     restart: bool
-    restart_reason: str | None
     mode: str
     observation_ns: int
     origin_ns: int
     expected_ns: int | None
     plan_end_ns: int | None
+    # Restart only: when the previous plan ended (0 at the start of an episode).
+    rest_ns: int | None
     frozen: int
-    prior: list | None
+    prior: dict | None  # as recorded: chunk_id, frozen, actions
     prior_chunk_id: str | None
-    params: dict
     sent_ns: int
     delay_estimate_ns: float | None
     start_ns: int | None
     window_size: int | None
-    history_dt_ns: list
-    state_history_dt_ns: list | None
+    observation: dict  # as recorded
+    received_ns: int | None
 
 
 class Session:
@@ -108,61 +174,76 @@ class Session:
         # waited for.
         self.gated = card.wants_prior
         self.mode = "immediate" if self.stop_and_go else config.takeover_mode
-        # Chunks are timed against the running plan and may be given a prior.
+        # Chunks are placed on the wall clock against the running plan.
         self.follows_plan = self.mode == "aligned"
-        if card.wants_prior and not self.stop_and_go and not self.follows_plan:
-            raise ValueError(
-                "A model with a prior needs takeover_mode aligned: the prior is cut "
-                "for the times at which the rows are executed"
-            )
-        if "rtc_max_lateness_ms" in config.model_fields_set and not (
+        # A new chunk has a moment at which it is expected to take over: when its
+        # rows are aligned to it, and when the model is shown what will have been
+        # executed by then.
+        self.timed = self.follows_plan or card.wants_prior
+        if "rtc_takeover_tolerance_ms" in config.model_fields_set and not (
             card.wants_prior and self.follows_plan
         ):
             raise ValueError(
-                "rtc_max_lateness_ms only applies to a model with a prior in "
+                "rtc_takeover_tolerance_ms only applies to a model with a prior in "
                 "asynchronous aligned inference; remove it"
             )
+        if config.rtc_manual_frozen_ms is not None and (
+            not card.wants_prior or self.stop_and_go
+        ):
+            raise ValueError(
+                "rtc_manual_frozen_ms only applies to a model with a prior in "
+                "asynchronous inference; remove it"
+            )
         declared = timing.declared_offsets_ns(
-            hz=card.action_hz, offset=card.offset, horizon=card.horizon, dt_ns=card.dt_ns
+            hz=card.action_hz,
+            offset=card.offset,
+            horizon=card.horizon,
+            dt_ns=card.dt_ns,
         )
         # Execution-time offset of every row from the observation time, as the card
         # declares it; None when every reply brings its own times.
         self.offsets_ns = (
-            None if declared is None else timing.scaled(declared, config.time_scale)
+            None
+            if declared is None
+            else timing.played_at(declared, config.playback_rate)
         )
-        self.prompt = config.prompt
+        self.delay_ns = round(config.observation_delay_ms * 1e6)
         self.skip_ms = config.action_skip_ms
         self.window_size = config.action_window_size
+        self.record_type = record_type(card)
         self.generation = None
         self.reset_pending = True
-        self.last_end = self.last_observation_ns = None
-        self.last_params = None
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
-        self.timeline = timing.Timeline()
+        self.plan = timing.Plan()
+        # Observation times of the requests sent since the last restart, newest
+        # first: as far back as the card's origin_lag reaches.
+        self.observations = deque(maxlen=math.ceil(card.origin_lag))
         # The executor's control period, as its receipts report it.
         self.period_ns = None
         # Since when the arm has been at rest: the time the executor reported its plan
         # completed, 0 before the episode's first plan. None while a plan is running.
         self.rest_ns = 0
-        # Why no chunk could be in time, kept for the restart that follows the wait.
+        # Why nothing is asked while the plan runs; None when requests are being sent.
         self.waited_for = None
         # The record of the decision that started the wait, until the node loop takes it.
         self._unasked = None
         self._awaiting_receipt = {}
 
     def observe_receipts(self, receipts):
-        """Fold executor receipts into the trajectory and the delay estimate."""
+        """Take the running plan and the delay estimate from the executor's receipts."""
         for receipt in receipts:
             chunk_id, status = receipt.get("chunk_id"), receipt.get("status")
-            self.period_ns = receipt.get("control_period_ns")
+            if receipt.get("control_period_ns") is not None:
+                self.period_ns = receipt["control_period_ns"]
             if status == "adopted":
-                self.timeline.adopt(chunk_id or "", *receipt["plan"])
+                # One receipt has the whole trajectory around its takeover.
+                self.plan.adopt(chunk_id or "", *receipt["plan"])
                 self.rest_ns = None
             elif (
                 status == "completed"
-                and not self.timeline.empty
-                and (chunk_id or "") == self.timeline.chunk_id
+                and not self.plan.empty
+                and (chunk_id or "") == self.plan.chunk_id
             ):
                 self.rest_ns = int(receipt["timestamp_ns"])
             if not chunk_id or status not in {"adopted", "rejected"}:
@@ -172,8 +253,8 @@ class Session:
             if sent is not None and received is not None:
                 self.delay.update(int(received) - sent)
 
-    def _wait(self, why, metadata, **decided):
-        """No chunk can take over the running plan in time: ask nothing until it has ended.
+    def _wait(self, why, metadata, observation, received_ns, **decided):
+        """Ask nothing until the running plan has ended.
 
         The first observation of a wait is recorded with what was decided for it.
         """
@@ -183,9 +264,9 @@ class Session:
         self.waited_for = why
         self._unasked = {
             "record": {
-                "no_request_reason": why,
-                "observation_timestamp_ns": int(metadata["timestamp"]),
-                **decided,
+                "observation": observation,
+                "timing": {"observation_received_ns": received_ns, **decided},
+                "decision": {"no_request_reason": why},
             },
             "record_metadata": _record_metadata(metadata),
         }
@@ -195,67 +276,58 @@ class Session:
         unasked, self._unasked = self._unasked, None
         return unasked
 
-    def prepare(self, generation, metadata, prompt, store, fields):
-        """Decide reset, takeover and prior for one observation; no model or image work.
+    def _check_parts(self, metadata):
+        """Check that the observation and the model agree on what a state vector is made of."""
+        try:
+            parts = tuple(
+                zip(metadata["state_parts"], metadata["state_part_sizes"], strict=True)
+            )
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(
+                "Observation metadata needs state_parts and state_part_sizes of equal length"
+            ) from None
+        for name, declared in (
+            ("observation.state", self.card.state_parts),
+            ("action", self.card.action_parts),
+        ):
+            if tuple(declared) != parts:
+                raise ValueError(
+                    f"The model card's {name}.parts are {list(declared)}, "
+                    f"but the observation's state is made of {list(parts)}"
+                )
 
-        Returns None when nothing is asked of the model for this observation.
-        While a plan is running that is the case in stop-and-go, and when no
+    def prepare(self, generation, metadata, written, received_ns=None):
+        """Decide reset, restart, takeover and prior for one observation; no model or image work.
+
+        ``written`` describes the observation as the ring writer stored it.
+        Returns None when nothing is asked of the model for this observation:
+        while a plan is running that is the case in stop-and-go, and when no
         chunk could take over in time. Once the executor reports the plan
         completed, the first observation taken after that starts afresh.
         """
         if generation != self.generation:
+            # A new episode: nothing before it relates to what follows.
             self.generation = generation
             self.reset_pending = True
-            self.last_end = self.last_observation_ns = None
-            self.timeline.clear()
+            self.plan.clear()
+            self.observations.clear()
             self.rest_ns, self.waited_for, self._unasked = 0, None, None
             self._awaiting_receipt.clear()
-        prompt = prompt or self.prompt
-
-        # The model is told to reset only for what it cannot see itself: a new episode
-        # and a long pause. The prompt is in every request; a change is the model's to judge.
-        reason = None
-        if self.reset_pending:
-            reason = "request"
-        elif (
-            not self.stop_and_go  # Waiting for execution is intentional in synchronous mode.
-            and self.last_end is not None
-            and self.config.reset_gap is not None
-            and time.monotonic() - self.last_end > self.config.reset_gap
-        ):
-            reason = "idle"
-
+        self._check_parts(metadata)
         observation_ns = int(metadata["timestamp"])
-        params = {name: metadata[name] for name in self.card.params if name in metadata}
-        if self.last_params is not None and params != self.last_params:
-            self.delay.parameters_changed()
-        self.last_params = params
+        observation = {
+            "id": written.observation_id,
+            "timestamp_ns": observation_ns,
+            # What the observation carries, and nothing remembered from before.
+            "prompt": written.prompt or "",
+            "image_source_timestamps": _text(written.image_source_timestamps),
+            "state_source_timestamps": _text(written.state_source_timestamps),
+        }
 
         sent_ns = self.clock()
         estimate = self.delay.value_ns
-        # A restart shows the model no prior and plays the chunk from its first row on
-        # arrival. It is what an arm at rest gets, from an observation taken at rest.
-        restart_reason = None
-        if self.rest_ns is not None:
-            if observation_ns <= self.rest_ns:
-                return None  # The arm was still moving in this observation.
-            if self.timeline.empty:
-                restart_reason = "first chunk"
-            elif self.stop_and_go:
-                restart_reason = "stop-and-go"
-            else:
-                restart_reason = "plan ended"
-                if self.waited_for is not None:
-                    restart_reason += f" (waited: {self.waited_for})"
-        elif self.stop_and_go:
-            return None  # Every chunk is played to its end.
-        elif self.card.wants_prior and estimate is None:
-            # The plan is running, but nothing says when a chunk would take over.
-            restart_reason = "no delay estimate yet"
-        restart = restart_reason is not None
-        # ``origin`` is the instant the rows' offsets count from: the observation time,
-        # unless the card's lag or observation_latency_ms moves it.
-        origin, expected, start_ns, frozen, prior, based_on, times, plan_end = (
+        # ``origin`` is the instant the rows' offsets count from.
+        origin, expected, start_ns, frozen, prior, wire_prior, plan_end, rest_ns = (
             observation_ns,
             None,
             None,
@@ -265,12 +337,25 @@ class Session:
             None,
             None,
         )
-        if not restart:
-            if self.card.origin_lag and self.last_observation_ns is not None:
-                origin -= round(
-                    self.card.origin_lag * (observation_ns - self.last_observation_ns)
+        restart = self.rest_ns is not None
+        if restart:
+            # The arm is at rest. It gets a chunk played from its first row on
+            # arrival, from an observation taken after the plan had ended.
+            if observation_ns - self.delay_ns <= self.rest_ns:
+                return None
+            rest_ns = self.rest_ns
+            origin -= self.delay_ns
+            self.observations.clear()
+        elif self.stop_and_go:
+            return None  # Every chunk is played to its end.
+        else:
+            # A plan is running: the new chunk goes on from it, or nothing is asked.
+            if self.card.origin_lag:
+                origin = timing.lagged_ns(
+                    [observation_ns, *self.observations], self.card.origin_lag
                 )
-            origin -= round(self.config.observation_latency_ms * 1e6)
+            origin -= self.delay_ns
+            times = None
             if self.offsets_ns is not None:
                 times = [origin + offset for offset in self.offsets_ns]
             if self.skip_ms:
@@ -280,59 +365,77 @@ class Session:
                 # execution time, so a slower playback cuts fewer of them.
                 # Compared to the microsecond: 3 rows at 30 Hz are 100 ms.
                 start_ns = origin + round(self.skip_ms * 1e6) - _SKIP_SLACK_NS
-            if self.follows_plan and estimate is not None:
+            manual = self.config.rtc_manual_frozen_ms
+            if manual is not None:
+                # Told, not estimated: the chunk takes over this long after its origin.
+                expected = origin + round(manual * 1e6)
+            elif self.timed and estimate is not None:
                 # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
                 # The executor starts the plan on its next command after the arrival.
                 expected = timing.next_command_ns(
                     sent_ns + round(estimate + self.config.takeover_margin_ms * 1e6),
                     self.period_ns,
                 )
-            if self.follows_plan and not self.timeline.empty:
+            decided = {"delay_estimate_ns": estimate, "expected_takeover_ns": expected}
+            if self.card.wants_prior and expected is None:
+                # Nothing says how much of the plan will have been executed.
+                self._wait(
+                    "no delay estimate yet",
+                    metadata,
+                    observation,
+                    received_ns,
+                    **decided,
+                )
+                return None
+            if self.timed:
                 # A chunk taken over after the plan has ended would start from a pose
                 # the arm left behind. The executor rejects it; do not compute it.
-                plan_end = self.timeline.end_ns
+                plan_end = self.plan.end_ns
                 if expected is not None and expected >= plan_end:
                     self._wait(
                         "a new chunk could not arrive before its end",
                         metadata,
-                        sent_timestamp_ns=sent_ns,
-                        delay_estimate_ns=estimate,
-                        expected_takeover_timestamp_ns=expected,
+                        observation,
+                        received_ns,
+                        **decided,
                     )
                     return None
             # The chunk starts to be executed at the later of the two; the rows before
-            # that are what the model is told to keep.
-            earliest = max((value for value in (expected, start_ns) if value is not None), default=None)
+            # that are what the model is told will have been executed.
+            earliest = max(
+                (value for value in (expected, start_ns) if value is not None),
+                default=None,
+            )
             if times is not None and earliest is not None:
                 frozen = timing.rows_before(times, earliest)
             if self.card.wants_prior:
-                sampled = None if frozen >= len(times) else self.timeline.sample(times)
+                sampled = (
+                    None
+                    if frozen >= len(times)
+                    else self.plan.sample(times, self.card.action_fields)
+                )
                 if sampled is None:
                     self._wait(
                         "every row of a new chunk would be frozen",
                         metadata,
-                        sent_timestamp_ns=sent_ns,
-                        delay_estimate_ns=estimate,
-                        expected_takeover_timestamp_ns=expected,
-                        frozen=frozen,
+                        observation,
+                        received_ns,
+                        **decided,
                     )
                     return None
-                prior, based_on = sampled.tolist(), self.timeline.chunk_id
+                covered, values = sampled
+                wire_prior = {
+                    "dt_ns": [int(when) - observation_ns for when in covered],
+                    "actions": {name: rows.tolist() for name, rows in values.items()},
+                    "frozen": frozen,
+                }
+                prior = {
+                    "chunk_id": self.plan.chunk_id,
+                    "frozen": frozen,
+                    "actions": _action_rows(covered, wire_prior["actions"]),
+                }
         self.waited_for = None
 
-        timestamps = metadata.get("history_timestamps")
-        if not isinstance(timestamps, (list, tuple)):
-            raise ValueError("Observation metadata needs history_timestamps as a list")
-        history = protocol.history_dt_ns(
-            timestamps, observation_ns, "history_timestamps"
-        )
-        state_history = None
-        if metadata.get("state_history_timestamps") is not None:
-            state_history = protocol.history_dt_ns(
-                metadata["state_history_timestamps"],
-                observation_ns,
-                "state_history_timestamps",
-            )
         meta = {
             "episode": metadata.get("episode_number"),
             "attempt": metadata.get("episode_attempt_id"),
@@ -340,69 +443,98 @@ class Session:
         request_id = uuid.uuid4().hex
         wire = protocol.build_request(
             request_id=request_id,
-            reset=reason is not None,
-            prompt=prompt,
+            reset=self.reset_pending,
+            restart=restart,
+            prompt=observation["prompt"],
             observation_ns=observation_ns,
-            history=history,
-            state_history=state_history,
-            store=store,
-            fields=fields,
-            card=self.card,
-            prior=prior,
-            frozen=frozen,
-            params=params,
+            images={
+                "dt_ns": protocol.history_dt_ns(
+                    written.image_timestamps_ns, observation_ns, "images"
+                ),
+                "arrays": written.images,
+            },
+            state={
+                "dt_ns": protocol.history_dt_ns(
+                    written.state_timestamps_ns, observation_ns, "states"
+                ),
+                "arrays": written.state,
+            },
+            store=written.store,
+            prior=wire_prior,
             meta={key: value for key, value in meta.items() if value is not None},
         )
-        self.last_observation_ns = observation_ns
+        self.observations.appendleft(observation_ns)
         return RequestContext(
             wire=wire,
             request_id=request_id,
             metadata=dict(metadata),
-            prompt=prompt,
-            reset=reason is not None,
-            reset_reason=reason,
+            reset=self.reset_pending,
             restart=restart,
-            restart_reason=restart_reason,
             mode="immediate" if restart else self.mode,
             observation_ns=observation_ns,
             origin_ns=origin,
             expected_ns=expected,
             plan_end_ns=plan_end,
+            rest_ns=rest_ns,
             frozen=frozen,
             prior=prior,
-            prior_chunk_id=based_on,
-            params=params,
+            prior_chunk_id=None if prior is None else prior["chunk_id"],
             sent_ns=sent_ns,
             delay_estimate_ns=estimate,
             start_ns=start_ns,
             window_size=self.window_size,
-            history_dt_ns=history,
-            state_history_dt_ns=state_history,
+            observation=observation,
+            received_ns=received_ns,
         )
+
+    def _policy_now(self, reply, has_actions):
+        """Return the observation time the model says it took as "now", or None for this one."""
+        now = reply.get("policy_now_ns")
+        if now is None:
+            if has_actions and self.card.origin_lag:
+                raise ValueError(
+                    "The model card declares origin_lag, so a reply with actions "
+                    "has to give policy_now_ns"
+                )
+            return None
+        if type(now) is not int or now <= 0:
+            raise ValueError("Reply policy_now_ns must be a positive integer")
+        return now
 
     def complete(self, context, reply, received_ns):
         """Turn a current reply into the chunk for the executor and one record."""
         protocol.check_reply(reply, context.request_id)
-        self.last_end = time.monotonic()
-        self.prompt = context.prompt
+        policy_timing = protocol.reply_timing(reply)
+        actions = protocol.reply_actions(reply, self.card)
+        policy_now = self._policy_now(reply, actions is not None)
         if context.reset:
             self.reset_pending = False
-        debug = reply.get("debug") or {}
-        full = reply.get("actions") or []
-        if isinstance(full, np.ndarray):
-            full = full.tolist()
-        rows = len(full)
+
+        discard = None
+        if actions is None:
+            discard = "the reply has no actions"
+        elif context.restart:
+            # The arm starts from rest on this chunk: it has to come from what
+            # the model saw after the previous plan had ended.
+            seen = context.observation_ns if policy_now is None else policy_now
+            if seen - self.delay_ns <= context.rest_ns:
+                discard = "policy_now_ns is not after the end of the previous plan"
 
         metadata = {
             key: context.metadata[key]
             for key in _EXECUTOR_METADATA
             if context.metadata.get(key) is not None
         }
-        metadata["reset"] = bool(context.restart and rows)
-        selected, row_times, action_times, window_start = [], [], [], 0
-        if rows:
+        metadata["reset"] = bool(context.restart and discard is None)
+        selected, row_times = None, []
+        reply_record = {"chunk_id": context.request_id, "policy_now_ns": policy_now}
+        if actions is not None:
+            rows = len(actions["qpos"])
             offsets = self._row_offsets(reply.get("dt_ns"), rows)
-            action_times = [context.origin_ns + offset for offset in offsets]
+            reply_record["actions"] = _action_rows(
+                [context.origin_ns + offset for offset in offsets], actions
+            )
+        if discard is None:
             chosen = timing.handoff(
                 context.mode,
                 offsets,
@@ -412,83 +544,76 @@ class Session:
                 window_size=context.window_size,
             )
             row_times = chosen.row_timestamps_ns
-            selected = full[chosen.start : chosen.start + len(row_times)]
-            window_start = chosen.start
+            end = chosen.start + len(row_times)
+            selected = {
+                name: rows_[chosen.start : end] for name, rows_ in actions.items()
+            }
+            reply_record.update(window_start=chosen.start, window_rows=len(row_times))
             metadata["chunk_id"] = context.request_id
-            deadline = context.plan_end_ns
-            lateness = self.config.rtc_max_lateness_ms
-            if context.prior is not None and lateness is not None:
-                # The executor takes over no earlier than the first row's time.
-                deadline = min(
-                    deadline,
-                    max(context.expected_ns, row_times[0]) + round(lateness * 1e6),
-                )
-            if deadline is not None:
-                metadata["takeover_deadline_ns"] = deadline
+            if context.mode == "aligned":
+                # Only rows with a time of their own can be too late for it.
+                deadline = context.plan_end_ns
+                tolerance = self.config.rtc_takeover_tolerance_ms
+                if context.prior is not None and tolerance is not None:
+                    # The executor takes over no earlier than the first row's time.
+                    deadline = min(
+                        deadline,
+                        max(context.expected_ns, row_times[0]) + round(tolerance * 1e6),
+                    )
+                if deadline is not None:
+                    metadata["takeover_deadline_ns"] = deadline
             if context.prior_chunk_id is not None:
                 metadata["prior_chunk_id"] = context.prior_chunk_id
         else:
+            LOGGER.info("Chunk %s is not executed: %s", context.request_id, discard)
             # Nothing reaches the executor: fall back to the node's own receive time.
             self.delay.update(received_ns - context.sent_ns)
 
-        model_log = debug.get("log")
         record = {
-            "chunk_id": context.request_id,
-            "sent_timestamp_ns": context.sent_ns,
-            "received_timestamp_ns": received_ns,
-            "prompt": context.prompt,
-            "observation_timestamp_ns": context.observation_ns,
-            "history_dt_ns": context.history_dt_ns,
-            "state_history_dt_ns": context.state_history_dt_ns,
-            "source_timestamps": _text(context.metadata.get("source_timestamps")),
-            "state_history_source_timestamps": _text(
-                context.metadata.get("state_history_source_timestamps")
-            ),
-            "params": _text(context.params),
+            "observation": context.observation,
             "prior": context.prior,
-            "frozen": context.frozen,
-            "reset_reason": context.reset_reason,
-            "restart_reason": context.restart_reason,
-            "takeover_mode": context.mode,
-            "expected_takeover_timestamp_ns": context.expected_ns,
-            "takeover_deadline_ns": metadata.get("takeover_deadline_ns"),
-            "delay_estimate_ns": context.delay_estimate_ns,
-            "prior_chunk_id": context.prior_chunk_id,
-            "actions": full,
-            "action_timestamps_ns": action_times,
-            "window_start": window_start,
-            "window_rows": len(selected),
-            "model_log": _text(model_log),
-            "timing": _text(debug.get("timing") or {}),
+            "timing": {
+                "observation_received_ns": context.received_ns,
+                "sent_ns": context.sent_ns,
+                "received_ns": received_ns,
+                "delay_estimate_ns": context.delay_estimate_ns,
+                "expected_takeover_ns": context.expected_ns,
+                "policy": policy_timing,
+            },
+            "decision": {"restart": context.restart, "discard_reason": discard},
+            "reply": reply_record,
+            "policy_log": _text((reply.get("debug") or {}).get("log")),
         }
         response = {
-            "positions": selected,
+            # {field: rows} for the executor; None when nothing is executed.
+            "actions": selected,
             # One time per handed-over row; starting at 0 = played from arrival.
             "timestamps_ns": row_times,
             "metadata": metadata,
-            "timing": dict(debug.get("timing") or {}),
+            "timing": policy_timing,
             "record": record,
             "record_metadata": _record_metadata(context.metadata),
+            "sent_ns": context.sent_ns,
         }
         self.chunk_index += 1
-        every = self.config.timing_log_every
+        every = self.config.request_log_every
         if every and self.chunk_index % every == 0:
             LOGGER.info(
-                "chunk=%s actions=%d policy=%.2fms mode=%s frozen=%d",
+                "chunk=%s actions=%d predict=%.2fms mode=%s restart=%s frozen=%d",
                 context.request_id,
-                len(selected),
-                response["timing"].get("policy_ms", 0),
+                len(row_times),
+                policy_timing["predict_ms"],
                 context.mode,
+                context.restart,
                 context.frozen,
             )
-        response["sent_ns"] = context.sent_ns
         return response
 
     def _row_offsets(self, reply_dt_ns, rows):
         """Execution-time offset of every row from the observation time; a reply's own win."""
         if reply_dt_ns is not None:
-            return timing.scaled(
-                timing.reply_offsets_ns(reply_dt_ns, rows), self.config.time_scale
+            return timing.played_at(
+                timing.reply_offsets_ns(reply_dt_ns, rows), self.config.playback_rate
             )
         if self.offsets_ns is None:
             raise ValueError(
@@ -502,12 +627,12 @@ class Session:
         return self.offsets_ns
 
     def sent(self, response):
-        """Consume the first window only after a nonempty current result was published."""
-        if response["positions"]:
-            self.reset_pending = False
+        """Remember when a published chunk was requested, for the delay its receipt reports."""
+        if response["actions"] is not None:
             self._awaiting_receipt[response["metadata"]["chunk_id"]] = response[
                 "sent_ns"
             ]
+
 
 def _record_metadata(metadata):
     """Name the episode a record belongs to."""
@@ -516,7 +641,7 @@ def _record_metadata(metadata):
 
 
 def _text(value):
-    """JSON text for a free-form value; text from another node passes through as it is."""
+    """JSON text for a free-form value; None stays None."""
     if value is None or isinstance(value, str):
         return value
     return json.dumps(value, separators=(",", ":"))
