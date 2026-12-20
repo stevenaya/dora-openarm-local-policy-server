@@ -115,9 +115,14 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         "loading",
         "ready",
     ]
-    # Before it reports ready the node tells the observer what the model reads.
+    # At Start, before anything is asked, the node tells the observer what the model reads.
     names = [name for name, _, _ in node.outputs]
-    assert names.index("observer_config") < names.index("status", 1)
+    assert names.count("observer_config") == 1
+    assert (
+        names.index("status", 1)
+        < names.index("observer_config")
+        < names.index("actions")
+    )
     _, config, _ = node.outputs[names.index("observer_config")]
     assert config.type == bridge.OBSERVER_CONFIG_TYPE and config.to_pylist() == [
         {

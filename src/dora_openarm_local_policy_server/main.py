@@ -74,8 +74,8 @@ class _Reader:
     """What the reader thread keeps from one observation to the next."""
 
     timing_every: int
-    # What the model reads of the state; set from its card before the first Start.
-    state_fields: tuple = ()
+    # The model's card; set once it has answered, before the first Start.
+    card: object = None
     previous_observation_id: int | None = None
     last_event_ns: int | None = None
     timing_index: int = 0
@@ -158,7 +158,9 @@ def _prepare_request(event, reader, shm_writer, protected_resources=()):
     reader.last_event_ns = event_ns
     reader.timing_index += 1
 
-    written = shm_writer.write(event["value"], reader.state_fields, protected_resources)
+    written = shm_writer.write(
+        event["value"], reader.card.state_fields, protected_resources
+    )
     ready_ns = time.perf_counter_ns()
 
     return _PreparedRequest(
@@ -347,6 +349,9 @@ def _main_dora(sock, *, config, shm_writer):
                                 )
                             params = _start_params(event["metadata"])
                             shared.active = True
+                            # Every episode begins by telling the observer what
+                            # its model reads; it sends nothing before the first.
+                            _send_observer_config(node, reading.card)
                         elif command in STOP_COMMANDS:
                             shared.active = False
                         else:
@@ -419,7 +424,7 @@ def _main_dora(sock, *, config, shm_writer):
                 if stopped.is_set():
                     return
                 shm_writer.slot_count = handshake.shm_slot_count
-                reading.state_fields = handshake.card.state_fields
+                reading.card = handshake.card
                 print(
                     f"Policy model: {handshake.card.name}, "
                     f"zero-copy input: {handshake.zero_copy_input}, "
@@ -428,8 +433,6 @@ def _main_dora(sock, *, config, shm_writer):
                     flush=True,
                 )
                 shared.ready = True
-                # The observer sends nothing until it knows what the model reads.
-                _send_observer_config(node, handshake.card)
                 _send_status(node, "ready", card=handshake.card.raw)
             _run_requests(node, io, cond, shared, stopped, session)
     except Exception as exc:

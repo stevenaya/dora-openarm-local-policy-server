@@ -57,12 +57,9 @@ The node sends `{"ping": true}` and waits for
 ```
 
 Any other protocol number, a missing card, or `ready` other than true stops the
-node with an error status. Once ready, the node
-
-1. publishes `observer_config`, which tells the observer what the model reads
-   (see [Observation](#observation)), and
-2. publishes the `ready` status with the card as JSON text in the metadata key
-   `model_card`, for whoever records the run. The node itself writes no file.
+node with an error status. Once ready, the node publishes the `ready` status
+with the card as JSON text in the metadata key `model_card`, for whoever
+records the run. The node itself writes no file.
 
 ### Model card
 
@@ -109,7 +106,8 @@ the model answers. `origin_lag` is described under [Takeover](#takeover).
 
 The observer sends nothing until it has the node's `observer_config`: one Arrow
 row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns}`
-taken from the card. Each observation is then one row with two tables,
+taken from the card. The node publishes it at every Start, so each episode's
+observations are what that episode's model reads. Each observation is then one row with two tables,
 `images` (`timestamp_ns`, one fixed-shape tensor column per camera,
 `source_timestamp_ns`) and `states` (`timestamp_ns`, `state` with the arm's
 fields, `source_timestamp_ns`), each with its own history. The node copies every
