@@ -310,6 +310,8 @@ class AttemptsNode(Node):
         self.outputs.append((name, values, metadata))
         records = [output for output in self.outputs if output[0] == "record"]
         if name == "status" and values[0].as_py() == "ready":
+            # Before Start nothing is asked, whatever the observation says of itself.
+            self.put("observation", T0 - 10, None)
             self.put("command", "start", "a")
             self.put("observation", T0, "old")  # still on its way when Start came
             self.put("observation", T0 + 10, "a")
@@ -322,7 +324,7 @@ class AttemptsNode(Node):
 def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
     monkeypatch, tmp_path
 ):
-    """Start's attempt fences what came before; a new attempt later is a new episode."""
+    """Nothing is asked before Start or of another attempt's leftovers; a new attempt later is a new episode."""
     model = FakeModel(horizon=3)
     node, error = run(
         monkeypatch,
@@ -387,6 +389,82 @@ def test_a_receipt_that_does_not_come_is_warned_about_once(
         if "No receipt from the executor" in record.getMessage()
     ]
     assert len(warnings) == 1 and chunk_id in warnings[0]
+
+
+class KeptInput(Node):
+    """Ten observations, each with its own pose; the executor adopts the first chunk."""
+
+    def __init__(self):
+        """Start with the observation that holds 1.0; the n-th holds n."""
+        super().__init__(make_observation(T0, value=1.0))
+
+    def feed(self, numbers):
+        """Queue the observations with these numbers."""
+        for number in numbers:
+            self.events.put(
+                {
+                    "type": "INPUT",
+                    "id": "observation",
+                    "value": make_observation(T0 + number, value=float(number)),
+                    "metadata": make_metadata(T0 + number),
+                }
+            )
+
+    def send_output(self, name, values, metadata):
+        """Record the output and queue what the scenario does next."""
+        if name == "status":
+            return super().send_output(name, values, metadata)
+        self.outputs.append((name, values, metadata))
+        if name == "actions" and metadata["reset"]:
+            # Five observations for a ring of four slots, then the receipt that
+            # lets the node ask again.
+            self.feed(range(2, 7))
+            receipt = receipt_for(metadata["chunk_id"], T0 + 5, [[0.0] * 16] * 300)
+            self.events.put(
+                {
+                    "type": "INPUT",
+                    "id": "receipt",
+                    "value": receipt_message(receipt),
+                    "metadata": {"episode_attempt_id": "attempt"},
+                }
+            )
+        elif name == "record":
+            asked = values.to_pylist()[0]["observation"]["timestamp_ns"] - T0
+            if asked == 6:
+                self.feed(range(7, 11))
+            elif asked == 10:
+                self.events.put({"type": "STOP"})
+
+
+def test_an_input_the_model_keeps_is_not_overwritten_until_it_is_released(
+    monkeypatch, tmp_path
+):
+    """A model that reads its input in place says when it is done with each one."""
+    model, first, seen = FakeModel(horizon=3), {}, {}
+
+    def keeping(io):
+        io.receive()
+        io.send({**model.handshake(), "shm_slot_count": 4})  # three and one kept
+        while (request := io.receive()) is not None:
+            request = wire_arrays(request)
+            reply = model.infer(request)
+            obs = request["obs"]
+            if not first:
+                first.update(store=obs["store"], qpos=obs["state"]["arrays"]["qpos"])
+                reply["released"] = []  # the first input is still being read
+            else:
+                # What the first input's slot holds by now.
+                kept = model._array(first["store"], first["qpos"])
+                seen[obs["t_ns"] - T0] = float(kept[0, 0])
+                reply["released"].append(first["store"]["sequence"])
+            io.send(reply)
+        model.close()
+
+    _, error = run(monkeypatch, tmp_path, keeping, node=KeptInput(), infer_hz=1000)
+    assert error is None
+    # Five observations later the kept input is still there; released, its slot
+    # is used again within the next four.
+    assert seen[6] == 1.0 and seen[10] != 1.0
 
 
 class StoppedWhileAsking(Node):
