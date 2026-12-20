@@ -2,7 +2,7 @@
 
 import pytest
 
-from dora_openarm_local_policy_server import timing
+from dora_openarm_local_policy_server import takeover, timing
 
 MS = 1_000_000
 
@@ -74,7 +74,7 @@ def test_row_offsets_from_card_reply_and_playback_rate():
 def test_handoff_modes():
     """Select rows and times for aligned and immediate hand-over."""
     offsets = [0, 10, 20, 30, 40]
-    whole = timing.handoff("aligned", offsets, origin_ns=1000)
+    whole = takeover.handoff("aligned", offsets, origin_ns=1000)
     assert whole.start == 0 and whole.row_timestamps_ns == [
         1000,
         1010,
@@ -83,27 +83,27 @@ def test_handoff_modes():
         1040,
     ]
     # Rows meant for before ``start_ns`` are left out.
-    skipped = timing.handoff("aligned", offsets, origin_ns=1000, start_ns=1010)
+    skipped = takeover.handoff("aligned", offsets, origin_ns=1000, start_ns=1010)
     assert skipped.start == 1 and skipped.row_timestamps_ns == [1010, 1020, 1030, 1040]
     # The size counts from the row in force at the expected takeover, not from row 0.
-    sized = timing.handoff(
+    sized = takeover.handoff(
         "aligned", offsets, origin_ns=1000, expected_ns=1025, window_size=2
     )
     assert sized.start == 0 and sized.row_timestamps_ns == [1000, 1010, 1020, 1030]
-    unexpected = timing.handoff("aligned", offsets, origin_ns=1000, window_size=2)
+    unexpected = takeover.handoff("aligned", offsets, origin_ns=1000, window_size=2)
     assert unexpected.row_timestamps_ns == [1000, 1010]
-    now = timing.handoff(
+    now = takeover.handoff(
         "immediate", offsets, origin_ns=1000, start_ns=1030, expected_ns=1035
     )
     assert now.start == 3 and now.row_timestamps_ns == [0, 10]
     # Rows meant for before the origin are never handed over; the next one starts the chunk.
     early = [-15, -5, 5, 15]
-    assert timing.handoff("aligned", early, origin_ns=1000).row_timestamps_ns == [
+    assert takeover.handoff("aligned", early, origin_ns=1000).row_timestamps_ns == [
         1005,
         1015,
     ]
-    played = timing.handoff("immediate", early, origin_ns=1000)
+    played = takeover.handoff("immediate", early, origin_ns=1000)
     assert played.start == 2 and played.row_timestamps_ns == [0, 10]
     # A boundary past the chunk still hands over its last row.
-    late = timing.handoff("aligned", offsets, origin_ns=1000, start_ns=5000)
+    late = takeover.handoff("aligned", offsets, origin_ns=1000, start_ns=5000)
     assert late.start == 4 and late.row_timestamps_ns == [1040]

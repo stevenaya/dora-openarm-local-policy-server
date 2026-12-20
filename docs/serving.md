@@ -16,12 +16,14 @@ Code map:
 | --- | --- |
 | `config.py` | settings, read once from the `POLICY_NODE` JSON variable |
 | `protocol.py` | handshake, model card, request and reply layout (protocol 5) |
-| `timing.py` | delay estimate, the executor's running plan, row times |
-| `session.py` | reset, restart, takeover, prior and window decisions; the record |
-| `execution.py` | executor receipts and the gate that waits for them |
-| `shm_ring.py` | observation arrays in a shared-memory ring |
+| `wire.py` | msgpack encoding of messages and arrays |
 | `transport.py` | how a request reaches the model: a local socket, or HTTP |
-| `main.py` | Dora inputs/outputs and the request loop |
+| `shm_ring.py` | observation arrays in a shared-memory ring |
+| `session.py` | what is kept from request to request, and the path of every observation and reply through the decisions |
+| `takeover.py` | how a chunk takes over the running plan: expected takeover, frozen rows, the prior, the rows handed over, the deadline |
+| `timing.py` | delay estimate, the executor's running plan, row times |
+| `record.py` | the recorder's row for every request |
+| `main.py` | Dora inputs/outputs, the reader, executor receipts and the request loop |
 | `fake_model.py` | a stand-in model for running the node without a real one |
 
 ## 1. Interfaces
@@ -530,7 +532,7 @@ recorded with `decision.no_request_reason` and a null `reply`. Later
 observations of the same wait are not recorded. Count requests by the rows that
 have a `reply`.
 
-The struct's Arrow type is made from the card (`session.record_type(card)`):
+The struct's Arrow type is made from the card (`record.record_type(card)`):
 the `action` structs have the card's action fields. A value that does not apply
 is null.
 

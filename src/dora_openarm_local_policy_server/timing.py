@@ -1,10 +1,10 @@
 """Time bookkeeping owned by the policy node: delay estimate, running plan, row times.
 
+How a chunk is placed against the plan is in ``takeover.py``.
+
 Everything here is plain arithmetic on integer nanoseconds of this machine's
 wall clock. No sockets, no Dora, no model.
 """
-
-from dataclasses import dataclass
 
 import numpy as np
 
@@ -106,18 +106,6 @@ def lagged_ns(observations_ns, lag):
     return int(newer) - round((lag - whole) * (int(newer) - int(older)))
 
 
-def next_command_ns(time_ns, period_ns):
-    """First time at or after ``time_ns`` at which the executor sends a command.
-
-    With a control rate the executor commands on the multiples of its control
-    period and starts a new plan on one of them. ``period_ns`` is what its
-    receipts report; None when it has no control rate.
-    """
-    if not period_ns:
-        return time_ns
-    return -(-time_ns // period_ns) * period_ns
-
-
 def interval_from_hz(hz):
     """Model interval in integer nanoseconds from the card's action frequency."""
     return round(1e9 / float(hz))
@@ -160,48 +148,3 @@ def played_at(offsets_ns, playback_rate):
             "playback_rate collapses two action rows onto the same nanosecond"
         )
     return result
-
-
-def rows_before(times_ns, instant_ns):
-    """Rows of a chunk that lie before ``instant_ns`` and will not be executed."""
-    return int(
-        np.searchsorted(np.asarray(times_ns, dtype=np.int64), instant_ns, side="left")
-    )
-
-
-@dataclass(frozen=True)
-class Handoff:
-    """What the executor is told about one chunk."""
-
-    start: int  # first row handed over
-    row_timestamps_ns: list  # one per handed-over row
-
-
-def handoff(
-    mode, offsets_ns, *, origin_ns, start_ns=None, expected_ns=None, window_size=None
-):
-    """Select the rows to hand over and give each its time.
-
-    Rows meant for before the origin, or before ``start_ns`` when that is given,
-    are left out. ``window_size`` bounds the rows that follow the one in force
-    at the expected takeover (``expected_ns``), or the first row handed over
-    when no takeover is expected.
-
-    - ``aligned``: absolute times; the executor takes over on arrival, or at the
-      first row's time when that is still ahead, and skips what is already past.
-    - ``immediate``: times from 0; the executor plays from the first row on arrival.
-    """
-    rows = len(offsets_ns)
-    absolute = [origin_ns + offset for offset in offsets_ns]
-    floor_ns = origin_ns if start_ns is None else max(origin_ns, start_ns)
-    start = min(rows_before(absolute, floor_ns), rows - 1)
-    first = start
-    if mode == "aligned" and expected_ns is not None:
-        first = max(
-            start, int(np.searchsorted(absolute, expected_ns, side="right")) - 1
-        )
-    end = rows if window_size is None else min(rows, first + int(window_size))
-    if mode == "immediate":
-        base = offsets_ns[start]
-        return Handoff(start, [offset - base for offset in offsets_ns[start:end]])
-    return Handoff(start, absolute[start:end])
