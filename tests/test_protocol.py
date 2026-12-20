@@ -124,6 +124,12 @@ def test_reply_actions_have_every_declared_field_row_for_row():
     ):
         with pytest.raises(ValueError, match="Reply actions"):
             protocol.reply_actions({"actions": bad}, card)
+    # A value that is no number would go on to the executor and the arms.
+    for bad in (np.nan, np.inf):
+        broken = rows.copy()
+        broken[1, 3] = bad
+        with pytest.raises(ValueError, match="torque must hold finite values"):
+            protocol.reply_actions({"actions": {"qpos": rows, "torque": broken}}, card)
 
 
 def test_reply_timing_is_the_runtimes_three_numbers():

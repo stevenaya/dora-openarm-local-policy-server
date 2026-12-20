@@ -274,6 +274,9 @@ def reply_actions(reply, card):
             raise ValueError(
                 f"Reply actions.{name} must be float32, {shape[0]} rows of {shape[1]} values"
             )
+        if not np.isfinite(value).all():
+            # Nothing after this checks it: the value would be commanded.
+            raise ValueError(f"Reply actions.{name} must hold finite values only")
     # Plain rows from here on: they are sliced, recorded and sent on as lists.
     return {name: actions[name].tolist() for name in card.action_fields}
 
