@@ -1,11 +1,18 @@
-# Caller-Side Policy Serving
+# How the policy node works
+
+This document describes the node in full: its interfaces and message formats,
+the loop, how it talks to the model, how a chunk is timed and handed to the
+executor, and the edge cases. The settings table is in the
+[README](../README.md#settings).
 
 The node owns everything about execution: when the model is reset, when a new
 chunk takes over, which rows are handed to the executor, what the model is shown
 of the trajectory already being executed, chunk IDs and the record of each
 request. The model only predicts: it returns its full chunk of actions.
 
-| File | Role |
+Code map:
+
+| File | Holds |
 | --- | --- |
 | `config.py` | settings, read once from the `POLICY_NODE` JSON variable |
 | `protocol.py` | handshake, model card, request and reply layout (protocol 5) |
@@ -17,36 +24,177 @@ request. The model only predicts: it returns its full chunk of actions.
 | `main.py` | Dora inputs/outputs and the request loop |
 | `fake_model.py` | a stand-in model for running the node without a real one |
 
-## Settings
+## 1. Interfaces
 
-The launcher passes the experiment file's `policy_node` section unchanged as JSON
-in `POLICY_NODE`. Unknown keys, wrong types and out-of-range values stop the node
-at startup with the offending key named. There are no per-key environment
-variables and no command-line options.
-
-| Key | Default | Meaning |
+| Direction | Name | Content |
 | --- | --- | --- |
-| `socket` | one of the two | Unix socket of a model process on this machine |
-| `url` | one of the two | `http://` or `https://` address of a model on another machine |
-| `start_timeout_sec` | 600 | how long to wait for the model to become ready |
-| `request_timeout_sec` | 10 | `url` only: a request not answered within this is given up |
-| `inference_mode` | `async` | `async` or `stop-and-go` |
-| `infer_hz` | 10 | upper bound on request rate |
-| `playback_rate` | 1.0 | how fast the model's rows are played: 1 as the model timed them, 0.5 at half speed (interval between rows = model interval / this) |
-| `takeover_mode` | `aligned` | `aligned`: every row at its own time; `immediate`: played from arrival |
-| `takeover_margin_ms` | 10 | added to the delay estimate for the expected takeover |
-| `rtc_takeover_tolerance_ms` | 0 | models with a prior, `aligned` only: a chunk the executor would take over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
-| `rtc_manual_frozen_ms` | null | models with a prior, `async` only: take the chunk to take over this long after the time its rows count from, instead of estimating that from the measured delay |
-| `observation_delay_ms` | 0 | how much older than its timestamp the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
-| `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
-| `action_window_size` | null | rows to execute; null = the rest of the chunk |
-| `request_log_every` | 1 | console line for every Nth request; 0 = silent |
-| `transport_log_every` | 20 | transport timing line for every Nth observation; 0 = silent |
+| input | `command` | Start or Stop. |
+| input | `observation` | One observation from the observer. |
+| input | `receipt` | What the executor did with a chunk. |
+| output | `actions` | An action chunk for the executor. |
+| output | `observer_config` | What the model reads, for the observer. |
+| output | `status` | `loading`, `ready` or `error`. |
+| output | `record` | One row per request, for the recorder. |
 
-The node has no prompt of its own: the prompt comes with each observation and
-is sent as it is (empty when the observation has none).
+The model is not a Dora node: it is a separate process reached through a Unix
+socket or HTTP, see [section 3](#3-connection-and-handshake).
 
-## Connection and handshake
+All times are Unix-epoch nanoseconds on this machine's wall clock
+(`time.time_ns()`). The observer and the executor have to use the same clock.
+
+### 1.1 `command` input
+
+The value is an Arrow array whose first element is a string.
+
+| Value | Effect |
+| --- | --- |
+| `start` | Begin an episode. Ignored until the model is ready. |
+| `stop`, `intervene`, `quit` | End the episode: nothing more is asked or sent. |
+| anything else | Ignored; nothing changes. |
+
+Metadata of `start`:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `episode_attempt_id` | string, required | Names the episode that starts. A Start without it stops the node with an error. |
+| `policy_params` | string, optional | The model parameters of the episode: a JSON object as text. Anything else stops the node with an error. |
+
+Both groups forget what belonged to the episode before: the observation waiting
+to be asked about, the receipts not yet read, and the wait for a receipt. A `start` while an episode runs is therefore a restart. On
+`start` the node also publishes `observer_config` (1.5). A request that is with
+the model at that moment is not cancelled; its reply is discarded when it comes
+([section 2](#2-the-loop)).
+
+### 1.2 `observation` input
+
+Each observation is one row with two tables,
+`images` (`timestamp_ns`, one fixed-shape tensor column per camera,
+`source_timestamp_ns`) and `states` (`timestamp_ns`, `state` with the arm's
+fields, `source_timestamp_ns`), each with its own history. The node copies every
+camera sent and the state fields the card lists into one ring slot.
+
+Metadata the node reads:
+
+| Key | Meaning |
+| --- | --- |
+| `episode_attempt_id` | The episode the observation was taken in, see [section 5](#5-episodes-and-scheduling). |
+| `timestamp` | The observation time, sent to the model as `obs.t_ns`. |
+| `state_parts`, `state_part_sizes` | What a state vector is made of. They have to equal the card's `observation.state.parts` and `action.parts`; otherwise the node stops with an error. |
+| `episode_number` | Optional; passed to the model in `meta` for its logs. |
+
+The task prompt is the `task_prompt` field of the value. The node has no prompt
+of its own: it sends the observation's as it is (empty when there is none).
+
+### 1.3 `receipt` input
+
+The executor publishes one receipt per chunk event (`chunk_id`,
+`status`, `timestamp_ns`, `received_timestamp_ns`, `control_period_ns` when the
+executor has a control rate, and for an adoption the `plan`: rows of
+`{timestamp_ns, action}`, like the rows the node sends). The plan of an adoption
+is one trajectory: what the previous plan commanded before the takeover,
+followed by the new plan; the receipt's `timestamp_ns` is where the new one
+starts. The node keeps only the newest adopted plan and reads the prior from it;
+it stitches nothing together. It takes its delay samples from the `adopted` and
+`rejected` receipts, and learns from `completed` that the plan has been played
+to its end. A receipt whose `episode_attempt_id` is not the node's current one
+is ignored.
+
+When the model takes a prior, and after every restart chunk, the next request
+waits for the previous chunk's receipt (`adopted` or `rejected`). No timeout
+switches modes; see [section 9](#9-edge-cases) for a receipt that does not come.
+
+### 1.4 `actions` output
+
+**Value.** An Arrow struct array, one row per handed-over action:
+`timestamp_ns` (int64; starting at 0 = play from arrival) and `action`, a struct
+with one `list<float32>` per action field of the card. 
+
+**Metadata.** It labels the chunk as a whole:
+
+| Metadata | Meaning |
+| --- | --- |
+| `chunk_id` | the request id |
+| `start_attempt_id` | the attempt the last Start named. It stays the same when the task changes without a Start, while `episode_attempt_id` follows the observations; the executor plays only chunks of its own last Start |
+| `action_parts`, `action_part_sizes` | the card's `action.parts`: the names and sizes the executor splits every field by |
+| `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
+| `reset` | `true`: the chunk was not computed from the running plan (a restart) |
+| `prior_chunk_id` | the plan the prior was sampled from |
+| `episode_attempt_id` | the observation's |
+
+Nothing else of the observation metadata is passed on.
+
+### 1.5 `observer_config` output
+
+The observer sends nothing until it has the node's `observer_config`: one Arrow
+row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns}`
+taken from the card. The node publishes it at every Start, with that Start's `episode_attempt_id`
+in the metadata; the observer sends observations only while the config it holds
+is the one for its last Start, so each episode's observations are what that
+episode's model reads.
+
+### 1.6 `status` output
+
+The value is a one-element string array; the metadata has `timestamp` and
+`message`.
+
+| Value | When | Metadata |
+| --- | --- | --- |
+| `loading` | Once, at startup, before the model is asked. | |
+| `ready` | Once, when the model has answered the handshake. | `model_card`: the card as the model sent it, as JSON text, for whoever records the run. |
+| `error` | Once, before the node exits with an error. | `message`: the error text. |
+
+### 1.7 `record` output
+
+One struct per request, described in [section 8](#8-recording).
+
+## 2. The loop
+
+At startup the node reads its settings, publishes `loading`, starts the reader,
+and waits for the model's handshake (at most `start_timeout_sec`). Then it
+publishes `ready` and the request loop begins. Two threads share a small state
+under one lock.
+
+**Reader.** Takes every Dora event.
+
+- `command`: applied at once, as in 1.1.
+- `receipt`: kept for the request loop if it belongs to the current episode;
+  the receipt a request is waiting for releases that wait.
+- `observation`: dropped unless an episode is running and the observation
+  belongs to it (section 5). Otherwise it is copied into a slot of the
+  shared-memory ring ([section 7](#7-shared-memory-ring)) and becomes the
+  *latest observation*. There is one such place: a newer observation replaces an
+  older one that has not been asked about. Before it is stored the episode is
+  checked again, because a Stop may have come during the copy.
+- A Dora `STOP`, or the `observation` input closing, ends the node.
+
+**Request loop.** Repeats these steps:
+
+```text
+1. Wait    until there is a latest observation,
+           no receipt is owed by the executor (1.3),
+           and 1 / infer_hz has passed since the last request of this episode
+2. Decide  take the observation and the receipts that came meanwhile;
+           work out restart, prior, frozen rows and the expected takeover (section 6)
+             nothing to ask -> record the start of the wait once, back to 1
+3. Ask     send the request, wait for the reply (section 4)
+4. Check   Start, Stop or a new episode came meanwhile?
+             yes -> discard the reply: nothing is sent, nothing is recorded
+             no  -> choose the rows, publish `actions`, publish `record`
+```
+
+One request is with the model at a time. The node waits for `infer_hz` before
+it takes the observation, not afterwards, so a slow model causes no catch-up
+burst and always gets the newest observation.
+
+Step 4 and the publication share the lock with the reader, so a chunk is never
+published for an episode that a Stop has already ended. Two things are done for
+a discarded reply as well: the ring slots it lists in `released` are freed, and
+an error reply stops the node.
+
+Any error, in either thread, ends the node: it publishes `error` with the text
+and exits with it.
+
+## 3. Connection and handshake
 
 The model is named by `socket` or by `url`. The messages are the same either
 way; what differs is where the observation's arrays are and what happens when
@@ -145,22 +293,11 @@ pose at the observation, 1 when row 0 is the next step, negative when the model
 also predicts rows before the observation. `horizon` is required with `hz`; with
 `dt_ns` it is the length of the list. A model that asks for a prior must declare
 one of the first two forms, because the prior is sampled at those times before
-the model answers. `origin_lag` is described under [Takeover](#takeover).
+the model answers. `origin_lag` is described under [Takeover](#6-takeover).
 
-## Observation
+## 4. Request and reply
 
-The observer sends nothing until it has the node's `observer_config`: one Arrow
-row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns}`
-taken from the card. The node publishes it at every Start, with that Start's `episode_attempt_id`
-in the metadata; the observer sends observations only while the config it holds
-is the one for its last Start, so each episode's observations are what that
-episode's model reads. Each observation is then one row with two tables,
-`images` (`timestamp_ns`, one fixed-shape tensor column per camera,
-`source_timestamp_ns`) and `states` (`timestamp_ns`, `state` with the arm's
-fields, `source_timestamp_ns`), each with its own history. The node copies every
-camera sent and the state fields the card lists into one ring slot.
-
-## Request
+### 4.1 Request
 
 ```json
 {"id": "…", "reset": false, "restart": false,
@@ -198,7 +335,7 @@ camera sent and the state fields the card lists into one ring slot.
   counts from the start of that slot. Over HTTP there is no `store`: the slot's
   bytes follow the message in the request body, and the offsets count from there.
 
-## Reply
+### 4.2 Reply
 
 ```json
 {"id": "…", "actions": {"qpos": {"dtype": "<f4", "shape": [2, 16], "data": "…"}}, "dt_ns": [0, 33333333],
@@ -236,7 +373,7 @@ and starts again with the first one that does. A reset that was due stays due,
 and the delay estimate is not touched. The node logs a warning for the first
 lost request, every twentieth in a row, and when replies come again.
 
-## Scheduling
+## 5. Episodes and scheduling
 
 A reader keeps the latest unsent observation while one inference is in flight.
 The node waits for `infer_hz` before selecting that observation, not afterwards,
@@ -258,7 +395,13 @@ accepted. A prompt change is not signalled. The prompt is in every request, so a
 model whose state depends on it compares the prompts itself; execution continues
 across the change, prior included.
 
-## Takeover
+Every chunk carries two names for the executor. `episode_attempt_id` is the
+episode of its observation. `start_attempt_id` is the episode the last Start
+named: it stays the same when the task changes without a Start. The executor
+plays only chunks of its own last Start, so a chunk asked for before a Stop and
+a new Start is never played after them, while a task change needs no Start.
+
+## 6. Takeover
 
 Row `i` of a chunk belongs at `origin + offset i / playback_rate`, where the
 offsets are the reply's `dt_ns` or the card's (`(offset + i) / hz`, or
@@ -357,42 +500,7 @@ What the executor is sent, by setting:
 
 A restart chunk is of the last kind whatever the settings.
 
-## Executor contract
-
-`actions` output: an Arrow struct array, one row per handed-over action:
-`timestamp_ns` (int64; starting at 0 = play from arrival) and `action`, a struct
-with one `list<float32>` per action field of the card. The metadata labels the
-chunk as a whole:
-
-| Metadata | Meaning |
-| --- | --- |
-| `chunk_id` | the request id |
-| `start_attempt_id` | the attempt the last Start named. It stays the same when the task changes without a Start, while `episode_attempt_id` follows the observations; the executor plays only chunks of its own last Start |
-| `action_parts`, `action_part_sizes` | the card's `action.parts`: the names and sizes the executor splits every field by |
-| `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
-| `reset` | `true`: the chunk was not computed from the running plan (a restart) |
-| `prior_chunk_id` | the plan the prior was sampled from |
-| `episode_attempt_id` | the observation's |
-
-Nothing else of the observation metadata is passed on.
-
-`receipt` input: the executor publishes one receipt per chunk event (`chunk_id`,
-`status`, `timestamp_ns`, `received_timestamp_ns`, `control_period_ns` when the
-executor has a control rate, and for an adoption the `plan`: rows of
-`{timestamp_ns, action}`, like the rows the node sends). The plan of an adoption
-is one trajectory: what the previous plan commanded before the takeover,
-followed by the new plan; the receipt's `timestamp_ns` is where the new one
-starts. The node keeps only the newest adopted plan and reads the prior from it;
-it stitches nothing together. It takes its delay samples from the `adopted` and
-`rejected` receipts, and learns from `completed` that the plan has been played
-to its end. A receipt whose `episode_attempt_id` is not the node's current one
-is ignored.
-
-When the model takes a prior, and after every restart chunk, the next request
-waits for the previous chunk's receipt (`adopted` or `rejected`). No timeout
-switches modes.
-
-## Shared-memory ring
+## 7. Shared-memory ring
 
 Every observation is first copied into a ring slot, whichever way it is then
 sent; over HTTP the slot is the buffer the request body is sent from, and it is
@@ -407,7 +515,7 @@ slots are protected; a slot is reused only after its sequence was listed in
 `released`. Sequence numbers count writes. Payload capacity is fixed by the
 first observation.
 
-## Recording
+## 8. Recording
 
 The node writes no file. For every accepted reply, those without actions
 included, it publishes one struct on the `record` output after the chunk went to
@@ -457,3 +565,34 @@ window_rows]`; in `immediate` mode the executor is given their times counted
 from the first handed-over row instead, and plays from arrival. Executor
 receipts are recorded separately, from the executor's own output; join on
 `chunk_id`.
+
+## 9. Edge cases
+
+- **Start before the model is ready** is ignored, and nothing remembers it.
+  Whoever sends Start waits for the `ready` status first.
+- **An observation before Start, or after Stop,** is dropped before it is
+  copied anywhere. Nothing is asked of the model outside an episode.
+- **Observations of the previous episode right after Start.** Until the first
+  observation of the Start's own episode has come, an observation that names
+  another episode is taken as left over and dropped. After that, another episode
+  on an observation is a task change and begins a new episode without a Start.
+- **A reply that comes after Stop, Start or a task change** moves nothing: no
+  chunk, no record, no delay sample. The model call itself is never cancelled,
+  so the next episode's first request waits for it to return.
+- **A receipt that does not come.** While the next request waits for the
+  executor's receipt of a chunk, nothing is asked, so the arm stays at the end
+  of its plan. After 2 seconds the node logs one warning that names the chunk.
+  The wait ends with the receipt, a Stop or a Start; it is never given up. An
+  executor that drops a chunk silently (a chunk of another Start, or one that
+  arrives while it is disabled) sends no receipt.
+- **A model that keeps its inputs** after it has answered names the number of
+  ring slots it needs in the handshake (`shm_slot_count`, at least three). A slot
+  it has not listed in `released` is not written again. If every slot is held, the node stops with `No free
+  shared-memory policy ring slot`.
+- **An observation larger than the first one** (more cameras, larger images, a
+  longer history) does not fit the ring and stops the node.
+- **A model error reply** stops the node, also when the reply would have been
+  discarded.
+- **No reply over HTTP** does not stop the node, see [4.2](#42-reply).
+- **Settings are fixed for the life of the process.** Restart the node to change
+  one.

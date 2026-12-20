@@ -1,45 +1,118 @@
 # dora-openarm-local-policy-server
 
-OpenArm's caller-side policy control. The node keeps the latest observation,
-paces requests, talks to a model over a Unix socket or HTTP, and decides
-everything about execution: resets, when a new chunk takes over, which rows go
-to the executor, and what the model is shown of the trajectory being executed.
-The model only predicts.
+A [Dora](https://dora-rs.ai/) node between the observer, a policy model and the
+actions executor on OpenArm: it asks the model about the newest observation,
+decides when and how the answer takes over from the trajectory being executed,
+and hands the rows to play to the executor. The model is a separate process,
+reached over a Unix socket or HTTP; it only predicts.
 
-- For a model on this machine (`socket`) observations travel through a
-  shared-memory ring and the message carries their description; for a model on
-  another machine (`url`) their bytes follow the message, sent by HTTP.
-  Messages are msgpack.
-- Settings come from the experiment file's `policy_node` section, passed whole
-  as JSON in `POLICY_NODE`.
-- The node neither blends nor filters commands; that remains in the executor.
-- At every Start the node tells the observer, on `observer_config`, which
-  cameras and which image and state history the model reads.
-- The node writes no file. Each request is published on `record` for the recorder,
-  and the model card travels with the `ready` status.
+## Usage
 
-See [serving](docs/serving.md) for the settings, the message layout (protocol 5),
-takeover timing and the executor contract.
+```yaml
+- id: policy-server
+  path: dora-openarm-local-policy-server
+  inputs:
+    observation:
+      source: observer/observation
+      queue_size: 1
+    command:
+      source: evaluation-ui/arm_command
+      queue_size: 20
+    receipt:
+      source: actions-executor/receipt
+      queue_size: 20
+  outputs:
+    - actions
+    - record
+    - observer_config
+    - status
+  env:
+    POLICY_NODE: '{"socket": "/dev/shm/policy.socket", "infer_hz": 10}'
+```
+
+## What it does
+
+- **The model.** At startup the node waits for the model's handshake and reads
+  its card: which cameras, state fields and history it reads, what its actions
+  are made of and when each row is meant. It publishes `ready` with the card.
+  For a model on this machine (`socket`) observations stay in a shared-memory
+  ring and the message describes them; for a model elsewhere (`url`) their bytes
+  follow the message over HTTP. Messages are msgpack.
+- **Start and Stop.** Nothing is asked of the model outside an episode. `start`
+  on `command` begins one and tells the observer, on `observer_config`, what the
+  model reads; `stop`, `intervene` and `quit` end it. A reply that comes after
+  the episode ended is discarded.
+- **Asking.** One request is with the model at a time, about the newest
+  observation, at most `infer_hz` times a second. Older observations that were
+  never asked about are dropped.
+- **Taking over.** The node keeps the plan the executor reports and decides for
+  every chunk whether it restarts from rest or takes over the running plan,
+  when the takeover is expected, which rows are left out, and by when the
+  executor must have taken it. A model that asks for it is shown the running
+  plan as a prior. The node neither blends nor filters; that is the executor's.
+- **Stop-and-go.** With `inference_mode: stop-and-go` every chunk is played
+  from its first row on arrival, and the next request waits for the executor to
+  report the previous chunk completed and then for a newer observation.
+- **Record.** The node writes no file. Every request is published on `record`
+  for the recorder.
+
+[docs/serving.md](docs/serving.md) describes the interfaces, the loop, the
+message layout (protocol 5), takeover timing, the record and the edge cases.
+
+## Settings
+
+All settings are one JSON object in the environment variable `POLICY_NODE`; the
+launcher passes the experiment file's `policy_node` section unchanged. It is
+validated once at startup: an unknown key, a wrong type or an out-of-range value
+stops the node with an error naming the key. There are no per-key environment
+variables and no command-line options.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `socket` | one of the two | Unix socket of a model process on this machine |
+| `url` | one of the two | `http://` or `https://` address of a model on another machine |
+| `start_timeout_sec` | 600 | how long to wait for the model to become ready |
+| `request_timeout_sec` | 10 | `url` only: a request not answered within this is given up |
+| `inference_mode` | `async` | `async` or `stop-and-go` |
+| `infer_hz` | 10 | upper bound on request rate |
+| `playback_rate` | 1.0 | how fast the model's rows are played: 1 as the model timed them, 0.5 at half speed (interval between rows = model interval / this) |
+| `takeover_mode` | `aligned` | `aligned`: every row at its own time; `immediate`: played from arrival |
+| `takeover_margin_ms` | 10 | added to the delay estimate for the expected takeover |
+| `rtc_takeover_tolerance_ms` | 0 | models with a prior, `aligned` only: a chunk the executor would take over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
+| `rtc_manual_frozen_ms` | null | models with a prior, `async` only: take the chunk to take over this long after the time its rows count from, instead of estimating that from the measured delay |
+| `observation_delay_ms` | 0 | how much older than its timestamp the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
+| `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
+| `action_window_size` | null | rows to execute; null = the rest of the chunk |
+| `request_log_every` | 1 | console line for every Nth request; 0 = silent |
+| `transport_log_every` | 20 | transport timing line for every Nth observation; 0 = silent |
+
+Exactly one of `socket` and `url` has to be set. `request_timeout_sec` may only
+be set with `url`, and `stop-and-go` needs `action_skip_ms: 0`. Over HTTP the
+node sends the token in the environment variable `OPENARM_POLICY_TOKEN`, when
+set; it is not a setting, so it is in no experiment file.
 
 ## Running without a real model
 
-`fake_model.py` is a stand-in that speaks the same protocol, checks every request
-strictly and answers with a hold-still trajectory:
+`fake_model.py` is a stand-in that speaks the same protocol, checks every
+request strictly and answers with a hold-still trajectory:
 
-```bash
+```console
 python -m dora_openarm_local_policy_server.fake_model --socket-path /dev/shm/fake.socket --prior
 ```
 
-## Stop-and-go
+## Development
 
-Set `policy_node.inference_mode: stop-and-go` (with `action_skip_ms: 0`).
-Every chunk is played from its first row on arrival, and the next request waits
-for the executor's `completed` receipt of the previous chunk and then for an
-observation newer than it. No timeout switches back to asynchronous inference.
+```console
+PYTHONPATH=src:tests python -m pytest
+ruff check src tests
+```
 
 ## License
 
-Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
+Licensed under the Apache License 2.0. See [LICENSE](LICENSE) for details.
+
 Copyright 2026 Enactic, Inc.
 
-All participation follows our [Code of Conduct](CODE_OF_CONDUCT.md).
+## Code of Conduct
+
+All participation in the OpenArm project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md).
