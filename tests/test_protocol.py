@@ -68,6 +68,9 @@ def test_handshake_rejections():
         (("action", "fields"), ["qpos", "qpos"], "distinct names"),
         (("action", "parts"), [], "action.parts"),
         (("action", "origin_lag"), -1.0, "origin_lag"),
+        # Evenly spaced rows need their number; a list of times replaces the rate.
+        (("action", "horizon"), None, "needs a positive action.horizon"),
+        (("action", "dt_ns"), [0, 10], "do not go with it"),
         (("observation", "state", "fields"), [], "must not be empty"),
         (("observation", "state", "history_dt_ns"), [-100], "end at 0"),
         (("observation", "images", "history_dt_ns"), [0, -100, 0], "end at 0"),

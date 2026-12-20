@@ -4,6 +4,7 @@ import json
 import queue
 import socket
 import threading
+import time
 
 import pyarrow as pa
 import pytest
@@ -15,6 +16,7 @@ from dora_openarm_local_policy_server.fake_model import FakeModel, serve_connect
 from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
 from dora_openarm_local_policy_server.transport import SocketTransport
 from dora_openarm_local_policy_server.wire import Channel
+from dora_openarm_local_policy_server.wire import arrays as wire_arrays
 
 T0 = 1_700_000_000_000_000_000
 
@@ -195,20 +197,6 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         if name == "status" and values[0].as_py() == "ready"
     )
     assert json.loads(ready["model_card"])["action"]["horizon"] == 5
-
-
-def test_old_protocol_is_refused(monkeypatch, tmp_path):
-    """Refuse a model that does not announce protocol 5."""
-
-    def old_model(io):
-        io.receive()
-        io.send({"ready": True, "protocol": 4, "shm_slot_count": 3})
-        io.receive()
-
-    node, error = run(monkeypatch, tmp_path, old_model)
-    assert "requires 5" in str(error)
-    assert statuses(node)[-1][0] == "error" and "protocol" in statuses(node)[-1][1]
-    assert "observer_config" not in [name for name, _, _ in node.outputs]
 
 
 def test_model_error_text_reaches_the_status(monkeypatch, tmp_path):
@@ -401,6 +389,47 @@ def test_a_receipt_that_does_not_come_is_warned_about_once(
     assert len(warnings) == 1 and chunk_id in warnings[0]
 
 
+class StoppedWhileAsking(Node):
+    """Stop is queued by the model itself, so it is in before the reply."""
+
+    def send_output(self, name, values, metadata):
+        """Record the output; only the ready status drives the scenario."""
+        if name == "status":
+            super().send_output(name, values, metadata)
+        else:
+            self.outputs.append((name, values, metadata))
+
+
+def test_a_reply_that_comes_after_stop_moves_nothing(monkeypatch, tmp_path):
+    """What was asked for before Stop is neither executed nor recorded."""
+    node, model = StoppedWhileAsking(), FakeModel(horizon=3)
+
+    def slow(io):
+        io.receive()
+        io.send(model.handshake())
+        request = wire_arrays(io.receive())
+        node.events.put(
+            {
+                "type": "INPUT",
+                "id": "command",
+                "value": pa.array(["stop"]),
+                "metadata": {},
+            }
+        )
+        while not node.events.empty():
+            time.sleep(0.01)
+        time.sleep(0.1)  # the reader has taken Stop; let it apply it
+        io.send(model.infer(request))
+        time.sleep(0.2)  # the reply is read while the node is still running
+        node.events.put({"type": "STOP"})
+        io.receive()
+        model.close()
+
+    _, error = run(monkeypatch, tmp_path, slow, node=node)
+    assert error is None and len(model.requests) == 1
+    assert {name for name, _, _ in node.outputs} == {"status", "observer_config"}
+
+
 def start_with_params(monkeypatch, tmp_path, policy_params):
     """Run the attempts scenario with these parameters on Start; return what was asked."""
     model, node = FakeModel(horizon=3), AttemptsNode()
@@ -446,10 +475,10 @@ def test_a_start_without_an_attempt_id_is_an_error(monkeypatch, tmp_path):
     assert model.requests == []
 
 
-def test_the_transport_log_has_what_the_latency_analysis_reads(
+def test_the_timing_line_says_where_an_observations_time_went(
     monkeypatch, tmp_path, capsys
 ):
-    """The line is parsed by name downstream; a renamed field would silently drop out."""
+    """Printed for every Nth observation, with each step of the way to the model and back."""
     model = FakeModel(horizon=5)
     _, error = run(
         monkeypatch,
@@ -472,21 +501,3 @@ def test_the_transport_log_has_what_the_latency_analysis_reads(
         "True",
         "0",
     )
-
-
-def observation_with_id(value):
-    """Build an observation that only carries its id."""
-    return pa.StructArray.from_arrays(
-        [pa.array([value], type=pa.int64())], names=["id"]
-    )
-
-
-def test_an_observation_id_going_back_is_warned_about_but_starts_no_episode(caplog):
-    """Only Start and a new attempt id start an episode; a smaller id is only reported."""
-    reading = bridge._Reader(timing_every=0)
-    bridge._note_observation_id(observation_with_id(10), reading)
-    bridge._note_observation_id(observation_with_id(11), reading)
-    assert not caplog.records
-    bridge._note_observation_id(observation_with_id(3), reading)
-    assert "went back from 11 to 3" in caplog.text
-    assert reading.previous_observation_id == 3

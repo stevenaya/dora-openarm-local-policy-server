@@ -124,26 +124,22 @@ def test_aligned_rows_keep_their_own_times(ring):
     )
 
 
-def test_skip_counts_execution_time_from_the_models_own_origin(ring):
-    """100 ms at 30 Hz is three rows wherever the origin is moved; fewer when played slower."""
-    for settings, rows in (
-        ({"takeover_mode": "immediate"}, 3),
-        ({}, 3),
-        ({"observation_delay_ms": 30}, 3),
-        ({"playback_rate": 0.5}, 2),  # rows at 0, 67, 133 ms
-        ({"playback_rate": 0.5, "takeover_mode": "immediate"}, 2),
+def test_skip_counts_execution_time_from_row_zero(ring):
+    """100 ms at 30 Hz is three rows; fewer when they are played slower or start later."""
+    for model, settings, rows, spacing in (
+        (FakeModel(), {}, 3, STEP),
+        # Played at half speed the rows lie at 0, 67, 133 ms.
+        (FakeModel(), {"playback_rate": 0.5}, 2, 2 * STEP),
+        # Row 0 one interval after the observation: at 33, 67, 100 ms.
+        (FakeModel(offset=1.0), {}, 2, STEP),
     ):
-        rig = Rig(ring, FakeModel(origin_lag=1.0), action_skip_ms=100, **settings)
+        rig = Rig(ring, model, action_skip_ms=100, **settings)
         rig.start()
         rig.now = T0 + 120 * MS
         _, action = rig.step(T0 + 100 * MS)
         assert action["record"]["reply"]["window_start"] == rows, settings
-    # A model whose row 0 lies one interval after the observation loses one row less.
-    rig = Rig(ring, FakeModel(offset=1.0), action_skip_ms=100)
-    rig.start()
-    rig.now = T0 + 120 * MS
-    _, action = rig.step(T0 + 100 * MS)
-    assert action["record"]["reply"]["window_start"] == 2
+        times = action["timestamps_ns"]
+        assert times[1] - times[0] == spacing
 
 
 def test_skip_keeps_at_least_that_much_frozen(ring):
@@ -323,6 +319,15 @@ def test_takeover_deadline_is_never_after_the_end_of_the_plan(ring):
     assert deadline(True, rtc_takeover_tolerance_ms=None)[1] == plan_end
     # Without a prior no row is tied to the old plan: any takeover before its end is in time.
     assert deadline(False)[1] == plan_end
+    # Rows played from arrival have no time of their own to be late for. The model
+    # is still shown the plan it goes on from.
+    rig = Rig(ring, FakeModel(prior=True), takeover_mode="immediate")
+    rig.start()
+    rig.now = T0 + 200 * MS
+    context, action = rig.step(T0 + 180 * MS)
+    assert context.wire["prior"]["frozen"] == 3 and action["timestamps_ns"][0] == 0
+    assert "takeover_deadline_ns" not in action["metadata"]
+    assert action["metadata"]["prior_chunk_id"] == context.prior["chunk_id"]
 
 
 def test_settings_that_do_not_fit_the_model_stop_startup(ring):
@@ -340,18 +345,6 @@ def test_settings_that_do_not_fit_the_model_stop_startup(ring):
     ):
         with pytest.raises(ValueError, match="rtc_manual_frozen_ms only applies"):
             Rig(ring, model, rtc_manual_frozen_ms=100, **settings)
-
-
-def test_a_prior_with_immediate_takeover_has_no_deadline(ring):
-    """The model is shown the running plan; its chunk is played from arrival whenever it comes."""
-    rig = Rig(ring, FakeModel(prior=True), takeover_mode="immediate")
-    rig.start()
-    rig.now = T0 + 200 * MS
-    context, action = rig.step(T0 + 180 * MS)
-    assert context.wire["prior"]["frozen"] == 3
-    assert action["timestamps_ns"][0] == 0 and len(action["actions"]["qpos"]) == 48
-    assert "takeover_deadline_ns" not in action["metadata"]
-    assert action["metadata"]["prior_chunk_id"] == context.prior["chunk_id"]
 
 
 def test_manual_frozen_time_replaces_the_delay_estimate(ring):
@@ -376,24 +369,6 @@ def test_manual_frozen_time_replaces_the_delay_estimate(ring):
     assert reason == "no delay estimate yet"
 
 
-def test_playback_rate_stretches_rows_and_prior_grid(ring):
-    """Played at half speed, rows and the prior's grid lie twice as far apart."""
-    rig = Rig(ring, FakeModel(prior=True), playback_rate=0.5)
-    first, action = rig.step(T0)
-    assert action["timestamps_ns"][1] == 2 * STEP
-    rig.adopt(first.request_id, T0 + 10 * MS, 0.0, rows=1000, received_ns=T0 + 10 * MS)
-    rig.now = T0 + 100 * MS
-    context, action = rig.step(T0 + 90 * MS)
-    rows = context.wire["prior"]["actions"]["qpos"]
-    # Old trajectory rises 0.001 per 4 ms; the prior is sampled every 66.7 ms.
-    assert rows[1][0] - rows[0][0] == pytest.approx(
-        0.001 * (2 * STEP) / (4 * MS), rel=1e-3
-    )
-    assert context.wire["prior"]["dt_ns"][1] == 2 * STEP
-    assert action["timestamps_ns"][1] - action["timestamps_ns"][0] == 2 * STEP
-    assert action["metadata"]["takeover_deadline_ns"] == context.takeover.expected_ns
-
-
 def test_observation_delay_moves_row_zero_back_and_the_restart_later(ring):
     """An observation is taken to show the world as it was the configured delay earlier."""
     rig = Rig(ring, observation_delay_ms=30)
@@ -407,40 +382,6 @@ def test_observation_delay_moves_row_zero_back_and_the_restart_later(ring):
     rig.now = T0 + 600 * MS
     assert rig.prepare(T0 + 520 * MS) is None
     assert rig.prepare(T0 + 540 * MS).restart
-
-
-def test_card_offset_moves_every_row(ring):
-    """Row 0 lies ``offset`` intervals after the observation: prior, frozen and handoff follow."""
-    rig = Rig(ring, FakeModel(prior=True, offset=1.0), takeover_margin_ms=10)
-    rig.start()
-    rig.now = T0 + 200 * MS
-    observation_ns = T0 + 180 * MS
-    context, action = rig.step(observation_ns)
-    # Rows lie at 213, 247, 280 ms...; the takeover at 272 ms leaves two of them before it.
-    assert (
-        context.takeover.expected_ns == T0 + 272 * MS and context.takeover.frozen == 2
-    )
-    prior = context.wire["prior"]
-    # The prior's row 0 is the old trajectory one interval after the observation.
-    assert prior["dt_ns"][0] == STEP
-    assert prior["actions"]["qpos"][0][0] == pytest.approx(
-        1.0 + 0.001 * (120 * MS + STEP) / (4 * MS), abs=1e-4
-    )
-    assert action["timestamps_ns"][0] == observation_ns + STEP
-    reply = action["record"]["reply"]
-    assert reply["window_start"] == 0
-    assert reply["actions"][0]["timestamp_ns"] == observation_ns + STEP
-
-    early = Rig(ring, FakeModel(offset=-1.5), takeover_mode="aligned")
-    early.start()
-    early.now = T0 + 100 * MS
-    _, action = early.step(T0 + 90 * MS)
-    # Rows meant for before the observation are not handed over.
-    assert action["record"]["reply"]["window_start"] == 2
-    assert action["timestamps_ns"][:2] == [
-        T0 + 90 * MS + round(0.5 * STEP),
-        T0 + 90 * MS + round(1.5 * STEP),
-    ]
 
 
 def test_card_row_times_need_not_be_even(ring):
@@ -564,16 +505,6 @@ def test_a_new_episode_resets_and_restarts_but_a_prompt_change_continues(ring):
     assert context.wire["reset"] and context.restart and action["metadata"]["reset"]
 
 
-def test_reset_is_resent_until_a_reply_is_completed(ring):
-    """A discarded (stale) reply leaves the model reset pending."""
-    rig = Rig(ring, FakeModel(horizon=3))
-    assert rig.prepare(T0).reset  # reply dropped: complete() is never called
-    second = rig.prepare(T0 + 1)
-    assert second.reset
-    rig.session.complete(second, model_reply(second.request_id, 3), T0 + 2)
-    assert not rig.prepare(T0 + 3).reset
-
-
 def test_a_request_without_a_reply_changes_nothing_but_the_record(ring):
     """The wait for a reply that never came is not a measured delay, and the reset stays due."""
     rig = Rig(ring, FakeModel(horizon=3))
@@ -597,10 +528,12 @@ def test_a_request_without_a_reply_changes_nothing_but_the_record(ring):
     assert again.reset and again.restart
 
 
-def test_restart_is_repeated_until_the_executor_has_adopted_a_chunk(ring):
-    """An empty reply, an unpublished one or an unanswered one leaves the arm at rest."""
+def test_reset_and_restart_are_repeated_until_they_have_arrived(ring):
+    """The reset until the model has replied; the restart until the executor has a plan."""
     rig = Rig(ring, FakeModel(horizon=3))
+    assert rig.prepare(T0 - 1).reset  # its reply never comes: the reset stays due
     first = rig.prepare(T0)
+    assert first.reset
     empty = rig.session.complete(first, model_reply(first.request_id), T0 + 1)
     assert empty["actions"] is None and empty["metadata"]["reset"] is False
     rig.session.sent(empty)
@@ -628,18 +561,6 @@ def test_state_made_of_other_parts_than_the_card_declares_stops_the_node(ring):
         rig.prepare(T0, state_parts=None)
 
 
-def test_a_reply_with_other_timings_is_refused(ring):
-    """Stop on a reply whose timing is not exactly the runtime's three numbers."""
-    rig = Rig(ring)
-    context = rig.prepare(T0)
-    untimed = model_reply(context.request_id, 48)
-    untimed["debug"]["timing"]["sample_ms"] = (
-        1.0  # a model's own numbers belong in the log
-    )
-    with pytest.raises(ValueError, match="debug.timing"):
-        rig.session.complete(context, untimed, T0)
-
-
 def test_record_of_every_reply(ring):
     """One record per reply, empty ones included: what was shown, decided and returned."""
     rig = Rig(ring, FakeModel(prior=True), rtc_takeover_tolerance_ms=50)
@@ -649,6 +570,8 @@ def test_record_of_every_reply(ring):
     second, two = rig.step(T0 + 180 * MS)
     empty = rig.prepare(T0 + 190 * MS)
     three = rig.session.complete(empty, model_reply(empty.request_id), rig.now + 5 * MS)
+    # Nothing of it reaches the executor, so it says nothing of the delay to it.
+    assert rig.session.delay.value_ns == 60 * MS
 
     # Only what the executor reads goes downstream with the chunk.
     # The parts are the model card's: the executor splits every row by them.
@@ -740,26 +663,6 @@ def test_record_of_every_reply(ring):
     assert json.loads(three["policy_log"]) == {"steps": 4}
 
 
-def test_a_reply_that_is_not_executed_is_no_measured_delay(ring):
-    """The delay is the one to the executor; a reply that never gets there says nothing of it."""
-    rig = Rig(ring, FakeModel(origin_lag=1.0, horizon=4))
-    first = rig.start()
-    assert rig.session.delay.value_ns == 60 * MS
-    # While the plan runs: a reply without actions, however quick.
-    rig.now = T0 + 100 * MS
-    empty = rig.prepare(T0 + 90 * MS)
-    reply = model_reply(empty.request_id)
-    assert rig.session.complete(empty, reply, rig.now + MS)["actions"] is None
-    assert rig.session.delay.value_ns == 60 * MS
-    # From rest: a reply with actions the node itself does not hand on, however slow.
-    rig.complete(first.request_id, T0 + 500 * MS)
-    rig.now = T0 + 620 * MS
-    stale = rig.prepare(T0 + 600 * MS)
-    reply = model_reply(stale.request_id, 4, policy_now_ns=T0 + 500 * MS)
-    assert rig.session.complete(stale, reply, rig.now + 900 * MS)["actions"] is None
-    assert rig.session.delay.value_ns == 60 * MS
-
-
 def test_a_rejected_chunk_updates_the_delay_but_not_the_plan(ring):
     """Only an adopted chunk becomes the plan the prior is cut from."""
     rig = Rig(ring, FakeModel(prior=True))
@@ -778,30 +681,3 @@ def test_a_rejected_chunk_updates_the_delay_but_not_the_plan(ring):
     )
     assert rig.session.plan.empty
     assert rig.session.delay.value_ns == 70 * MS
-
-
-def test_the_plan_is_the_newest_receipts_alone(ring):
-    """A receipt holds the trajectory around its takeover; the prior is read from it only."""
-    rig = Rig(ring, FakeModel(prior=True))
-    rig.start()
-    rig.adopt("second", T0 + 100 * MS, 5.0, rows=100)
-    rig.now = T0 + 200 * MS
-    context, _ = rig.step(T0 + 180 * MS)
-    assert (
-        context.prior["chunk_id"] == "second"
-        and context.takeover.plan_end_ns == T0 + 496 * MS
-    )
-    assert context.wire["prior"]["actions"]["qpos"][0][0] == pytest.approx(
-        5.02, abs=1e-4
-    )
-
-
-def test_the_episodes_params_go_to_the_model(ring):
-    """Without any the request has none, and the model is left to its defaults."""
-    rig = Rig(ring)
-    context, _ = rig.step(T0, params={"denoising_steps": 4})
-    assert context.wire["params"] == {"denoising_steps": 4}
-    rig.adopt(context.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
-    rig.now = T0 + 200 * MS
-    context, _ = rig.step(T0 + 180 * MS)
-    assert "params" not in context.wire

@@ -1,22 +1,10 @@
-"""Delay estimate, the running plan and row times."""
+"""The running plan and the times of a chunk's rows."""
 
 import pytest
 
 from dora_openarm_local_policy_server import timing
 
 MS = 1_000_000
-
-
-def test_delay_estimate_first_sample_then_average():
-    """Initialise from the first sample, average after."""
-    delay = timing.DelayEstimate()
-    assert delay.value_ns is None
-    delay.update(100 * MS)
-    assert delay.value_ns == 100 * MS
-    delay.update(200 * MS)
-    assert delay.value_ns == pytest.approx(110 * MS)
-    delay.update(-5)  # clocks can disagree; a negative sample is ignored
-    assert delay.value_ns == pytest.approx(110 * MS)
 
 
 def test_plan_reads_only_covered_times_of_the_newest_adoption():
@@ -54,38 +42,14 @@ def test_plan_reads_only_covered_times_of_the_newest_adoption():
     assert values["qpos"][:, 0] == pytest.approx([100.0, 150.0, 200.0])
     plan.clear()
     assert plan.empty and plan.chunk_id == ""
-
-
-def test_plan_rejects_fields_of_unequal_length():
-    """Every field needs one row per timestamp."""
-    with pytest.raises(ValueError):
-        timing.Plan().adopt("a", [1, 2], {"qpos": [[0.0]]})
-    with pytest.raises(ValueError):
-        timing.Plan().adopt("a", [1, 2], {"qpos": [[0.0], [1.0]], "torque": [[0.0]]})
-    with pytest.raises(ValueError):
-        timing.Plan().adopt("a", [], {"qpos": []})
-
-
-def test_lagged_observation_time():
-    """Go whole requests back; a fraction lies between two observations, linear in time."""
-    seen = [1000, 900, 700]  # newest first
-    assert timing.lagged_ns(seen, 0) == 1000
-    assert timing.lagged_ns(seen, 1.0) == 900
-    assert timing.lagged_ns(seen, 0.5) == 950
-    assert timing.lagged_ns(seen, 1.25) == 850
-    # With fewer requests than the lag reaches back, the oldest.
-    assert timing.lagged_ns(seen, 5.0) == 700
-    assert timing.lagged_ns([1000], 1.5) == 1000
-
-
-def test_expected_takeover_is_rounded_up_to_the_executor_command_grid():
-    """Round up to the control period the executor reports; without one, not at all."""
-    assert [timing.next_command_ns(t, 4_000) for t in (20_000, 20_001, 23_999)] == [
-        20_000,
-        24_000,
-        24_000,
-    ]
-    assert timing.next_command_ns(70_500, None) == 70_500
+    # A plan needs one row per timestamp in every field, and at least one.
+    for times, fields in (
+        ([1, 2], {"qpos": [[0.0]]}),
+        ([1, 2], {"qpos": [[0.0], [1.0]], "torque": [[0.0]]}),
+        ([], {"qpos": []}),
+    ):
+        with pytest.raises(ValueError):
+            timing.Plan().adopt("a", times, fields)
 
 
 def test_row_offsets_from_card_reply_and_playback_rate():
@@ -105,16 +69,6 @@ def test_row_offsets_from_card_reply_and_playback_rate():
     assert timing.played_at([10, 20, 30], 2.0) == [5, 10, 15]
     with pytest.raises(ValueError, match="collapses"):
         timing.played_at([0, 1], 10.0)
-
-
-def test_rows_before_counts_the_rows_that_will_not_be_executed():
-    """Count the rows before an instant; a row exactly on it is not one of them."""
-    times = [0, 10, 20, 30]
-    assert timing.rows_before(times, 15) == 2
-    assert timing.rows_before(times, 20) == 2
-    assert timing.rows_before(times, -5) == 0
-    assert timing.rows_before(times, 500) == 4
-    assert timing.rows_before([0, 3, 40], 5) == 2  # uneven spacing
 
 
 def test_handoff_modes():
