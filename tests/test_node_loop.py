@@ -157,7 +157,13 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
     assert values.field("action").field("qpos")[0].as_py() == pytest.approx(
         [1.5] * 16
     )  # the stand-in model holds the newest pose
-    assert set(metadata) == {"chunk_id", "reset", "episode_attempt_id"}
+    assert set(metadata) == {
+        "chunk_id",
+        "reset",
+        "episode_attempt_id",
+        "action_parts",
+        "action_part_sizes",
+    }
     assert metadata["reset"] is True
     assert metadata["chunk_id"] == request["id"]
     # The reply is recorded once, after the chunk went to the executor.

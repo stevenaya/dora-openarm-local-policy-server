@@ -550,6 +550,9 @@ class Session:
             }
             reply_record.update(window_start=chosen.start, window_rows=len(row_times))
             metadata["chunk_id"] = context.request_id
+            # Which values of a row are which arm's: the executor splits by it.
+            metadata["action_parts"] = [name for name, _ in self.card.action_parts]
+            metadata["action_part_sizes"] = [size for _, size in self.card.action_parts]
             if context.mode == "aligned":
                 # Only rows with a time of their own can be too late for it.
                 deadline = context.plan_end_ns

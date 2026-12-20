@@ -297,6 +297,7 @@ chunk as a whole:
 | Metadata | Meaning |
 | --- | --- |
 | `chunk_id` | the request id |
+| `action_parts`, `action_part_sizes` | the card's `action.parts`: the names and sizes the executor splits every field by |
 | `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
 | `reset` | `true`: the chunk was not computed from the running plan (a restart) |
 | `prior_chunk_id` | the plan the prior was sampled from |

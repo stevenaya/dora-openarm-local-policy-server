@@ -615,7 +615,16 @@ def test_record_of_every_reply(ring):
     three = rig.session.complete(empty, model_reply(empty.request_id), rig.now + 5 * MS)
 
     # Only what the executor reads goes downstream with the chunk.
-    assert set(one["metadata"]) == {"episode_attempt_id", "reset", "chunk_id"}
+    # The parts are the model card's: the executor splits every row by them.
+    assert one["metadata"]["action_parts"] == ["right", "left"]
+    assert one["metadata"]["action_part_sizes"] == [8, 8]
+    assert set(one["metadata"]) == {
+        "episode_attempt_id",
+        "reset",
+        "chunk_id",
+        "action_parts",
+        "action_part_sizes",
+    }
     assert set(two["metadata"]) - set(one["metadata"]) == {
         "takeover_deadline_ns",
         "prior_chunk_id",
