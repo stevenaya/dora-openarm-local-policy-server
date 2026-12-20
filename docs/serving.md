@@ -397,11 +397,10 @@ switches modes.
 Every observation is first copied into a ring slot, whichever way it is then
 sent; over HTTP the slot is the buffer the request body is sent from, and it is
 free again once the request is over. The transport log line shows both steps:
-`prepare_input` is the copy into the ring, `json_request` the encoding of the
+`prepare_input` is the copy into the ring, `encode_request` the encoding of the
 message, `write_flush` the sending (over HTTP that includes the arrays' bytes),
-`response_wait` the wait for the reply and `json_response` its decoding. The
-two `json_` names are from when the messages were JSON; the analysis scripts
-read them.
+`response_wait` the wait for the reply and `decode_response` its decoding;
+`round_trip` runs from the start of the encoding to the arrival of the reply.
 
 The slot count comes from the handshake. Pending, in-flight and model-retained
 slots are protected; a slot is reused only after its sequence was listed in

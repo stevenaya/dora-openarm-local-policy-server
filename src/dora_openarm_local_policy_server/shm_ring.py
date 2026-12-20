@@ -132,11 +132,6 @@ class SharedMemoryRingWriter:
         self.next_slot = 0
         self.sequence = 0
 
-    @property
-    def enabled(self):
-        """Return whether the backing mmap has been allocated."""
-        return self.mapping is not None
-
     def _initialize(self, payload_size):
         slot_size = _align(max(1, payload_size), mmap.PAGESIZE)
         ring_size = slot_size * self.slot_count

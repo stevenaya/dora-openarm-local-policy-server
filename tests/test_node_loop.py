@@ -465,8 +465,7 @@ def test_the_transport_log_has_what_the_latency_analysis_reads(
         if "[local-policy timing]" in line
     ]
     fields = dict(item.split("=", 1) for item in line.split()[2:])
-    # The workspace's latency analysis reads these by name.
-    for key in ("socket_rtt", "loop", "queued", "prepare_input", "next_request_wait"):
+    for key in ("round_trip", "loop", "queued", "prepare_input", "next_request_wait"):
         assert fields[key].endswith("ms") and float(fields[key][:-2]) >= 0
     assert (fields["actions"], fields["reset"], fields["dropped_stale"]) == (
         "5",

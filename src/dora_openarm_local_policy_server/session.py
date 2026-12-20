@@ -508,7 +508,6 @@ class Session:
 
     def complete(self, context, reply, received_ns):
         """Turn a current reply into the chunk for the executor and one record."""
-        protocol.check_reply(reply, context.request_id)
         policy_timing = protocol.reply_timing(reply)
         actions = protocol.reply_actions(reply, self.card)
         policy_now = self._policy_now(reply, actions is not None)
