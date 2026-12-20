@@ -744,6 +744,26 @@ def test_record_of_every_reply(ring):
     assert json.loads(three["policy_log"]) == {"steps": 4}
 
 
+def test_a_reply_that_is_not_executed_is_no_measured_delay(ring):
+    """The delay is the one to the executor; a reply that never gets there says nothing of it."""
+    rig = Rig(ring, FakeModel(origin_lag=1.0, horizon=4))
+    first = rig.start()
+    assert rig.session.delay.value_ns == 60 * MS
+    # While the plan runs: a reply without actions, however quick.
+    rig.now = T0 + 100 * MS
+    empty = rig.prepare(T0 + 90 * MS)
+    reply = model_reply(empty.request_id)
+    assert rig.session.complete(empty, reply, rig.now + MS)["actions"] is None
+    assert rig.session.delay.value_ns == 60 * MS
+    # From rest: a reply with actions the node itself does not hand on, however slow.
+    rig.complete(first.request_id, T0 + 500 * MS)
+    rig.now = T0 + 620 * MS
+    stale = rig.prepare(T0 + 600 * MS)
+    reply = model_reply(stale.request_id, 4, policy_now_ns=T0 + 500 * MS)
+    assert rig.session.complete(stale, reply, rig.now + 900 * MS)["actions"] is None
+    assert rig.session.delay.value_ns == 60 * MS
+
+
 def test_a_rejected_chunk_updates_the_delay_but_not_the_plan(ring):
     """Only an adopted chunk becomes the plan the prior is cut from."""
     rig = Rig(ring, FakeModel(prior=True))

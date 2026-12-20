@@ -574,9 +574,9 @@ class Session:
             if context.prior is not None:
                 metadata["prior_chunk_id"] = context.prior["chunk_id"]
         else:
+            # Nothing reaches the executor, so nothing measures the delay to it:
+            # the estimate comes from the executor's receipts alone.
             LOGGER.info("Chunk %s is not executed: %s", context.request_id, discard)
-            # Nothing reaches the executor: fall back to the node's own receive time.
-            self.delay.update(received_ns - context.sent_ns)
 
         record = {
             "observation": context.observation,

@@ -340,9 +340,10 @@ therefore runs like stop-and-go.
 the first handed-over row when no takeover is expected), so the rows that are
 past on arrival do not shorten what is left to execute.
 
-The delay sample for a chunk is *executor received − node sent* (node received −
-node sent when nothing was handed over). The estimate is the first sample, then
-`0.9 × old + 0.1 × new`.
+The delay sample for a chunk is *executor received − node sent*, taken from the
+executor's receipt of it. A reply that hands nothing to the executor (no
+actions, or a restart chunk the node does not use) gives no sample. The
+estimate is the first sample, then `0.9 × old + 0.1 × new`.
 
 What the executor is sent, by setting:
 
