@@ -234,8 +234,8 @@ class Session:
         """Take the running plan and the delay estimate from the executor's receipts."""
         for receipt in receipts:
             chunk_id, status = receipt.get("chunk_id"), receipt.get("status")
-            if receipt.get("control_period_ns") is not None:
-                self.period_ns = receipt["control_period_ns"]
+            # Absent: the executor has no control rate and commands the rows as they are.
+            self.period_ns = receipt.get("control_period_ns")
             if status == "adopted":
                 # One receipt has the whole trajectory around its takeover.
                 self.plan.adopt(chunk_id or "", *receipt["plan"])

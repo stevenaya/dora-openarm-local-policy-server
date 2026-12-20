@@ -72,7 +72,14 @@ class Rig:
     def complete(self, chunk_id, at_ns):
         """Report that the executor played ``chunk_id`` to its end at ``at_ns``."""
         self.session.observe_receipts(
-            [{"chunk_id": chunk_id, "status": "completed", "timestamp_ns": at_ns}]
+            [
+                {
+                    "chunk_id": chunk_id,
+                    "status": "completed",
+                    "timestamp_ns": at_ns,
+                    "control_period_ns": 4 * MS,
+                }
+            ]
         )
 
 
@@ -700,6 +707,7 @@ def test_a_rejected_chunk_updates_the_delay_but_not_the_plan(ring):
                 "timestamp_ns": T0 + 70 * MS,
                 "received_timestamp_ns": T0 + 70 * MS,
                 "rejection_reason": "late beyond tolerance",
+                "control_period_ns": 4 * MS,
             }
         ]
     )

@@ -231,6 +231,7 @@ class PlayingNode(Node):
                 "chunk_id": chunk_id,
                 "status": "completed",
                 "timestamp_ns": T0 + 50,
+                "control_period_ns": 4_000_000,
             }
             for kind, value in (
                 ("receipt", receipt_for(chunk_id, T0 + 5, [[0.0] * 16] * 3)),
