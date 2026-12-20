@@ -195,8 +195,8 @@ camera sent and the state fields the card lists into one ring slot.
   declare or an invalid value is an error reply.
 - `meta` is for logs — a model must not depend on it.
 - `obs.store` names the ring slot the arrays lie in, and every array's `offset`
-  counts from the start of that slot. Over HTTP there is no `store`: each entry
-  of `arrays` is the array itself, `{dtype, shape, data}`.
+  counts from the start of that slot. Over HTTP there is no `store`: the slot's
+  bytes follow the message in the request body, and the offsets count from there.
 
 ## Reply
 
@@ -397,7 +397,7 @@ Every observation is first copied into a ring slot, whichever way it is then
 sent; over HTTP the slot is the buffer the request body is sent from, and it is
 free again once the request is over. The transport log line shows both steps:
 `prepare_input` is the copy into the ring, `json_request` the encoding of the
-message (over HTTP that packs the arrays into it), `write_flush` the sending,
+message, `write_flush` the sending (over HTTP that includes the arrays' bytes),
 `response_wait` the wait for the reply and `json_response` its decoding. The
 two `json_` names are from when the messages were JSON; the analysis scripts
 read them.
