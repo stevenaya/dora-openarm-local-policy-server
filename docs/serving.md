@@ -144,7 +144,8 @@ camera sent and the state fields the card lists into one ring slot.
   have been executed when it takes over. It can exceed the rows of the prior.
 - `params` are the model parameters the start command set for the episode: the
   JSON object in its `policy_params` metadata, sent unchanged with every request
-  until the next Start. Without it the request has no `params` and the model
+  until the next Start. They are not in the request record: whoever sends
+  Start records them once for the episode. Without it the request has no `params` and the model
   uses its defaults. The model checks them against its card; a name it did not
   declare or an invalid value is an error reply.
 - `meta` is for logs — a model must not depend on it.
@@ -380,7 +381,6 @@ is null.
 | | `window_start` | int64 | first row handed to the executor; null when discarded |
 | | `window_rows` | int64 | number of rows handed to the executor |
 | | `actions` | list of `{timestamp_ns, action{…}}` | the model's full reply; each row with the time it is meant for, always absolute |
-| `params` | | string | JSON of the `params` sent with the request; null when there were none |
 | `policy_log` | | string | JSON of the model's `debug.log` |
 
 The rows handed to the executor are `reply.actions[window_start : window_start +

@@ -657,7 +657,6 @@ def test_record_of_every_reply(ring):
         "timing",
         "decision",
         "reply",
-        "params",
         "policy_log",
     ]
     one, two, three = table.to_pylist()
@@ -756,14 +755,12 @@ def test_the_plan_is_the_newest_receipts_alone(ring):
     )
 
 
-def test_the_episodes_params_go_to_the_model_and_into_the_record(ring):
-    """What the model was told to use is in the request and can be read back afterwards."""
+def test_the_episodes_params_go_to_the_model(ring):
+    """Without any the request has none, and the model is left to its defaults."""
     rig = Rig(ring)
-    context, action = rig.step(T0, params={"denoising_steps": 4})
+    context, _ = rig.step(T0, params={"denoising_steps": 4})
     assert context.wire["params"] == {"denoising_steps": 4}
-    assert json.loads(action["record"]["params"]) == {"denoising_steps": 4}
-    # Without any the model is left to its defaults, and the record says so.
     rig.adopt(context.request_id, T0 + 60 * MS, 1.0, received_ns=T0 + 60 * MS)
     rig.now = T0 + 200 * MS
-    context, action = rig.step(T0 + 180 * MS)
-    assert "params" not in context.wire and action["record"]["params"] is None
+    context, _ = rig.step(T0 + 180 * MS)
+    assert "params" not in context.wire
