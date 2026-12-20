@@ -13,6 +13,7 @@ from dora_openarm_local_policy_server import main as bridge
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel, serve_connection
 from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
+from dora_openarm_local_policy_server.transport import SocketTransport
 
 T0 = 1_700_000_000_000_000_000
 
@@ -79,12 +80,13 @@ def run(monkeypatch, tmp_path, handler, node=None, **settings):
     settings = {"transport_log_every": 0, **settings}
     config = Config(socket=path, start_timeout_sec=5, **settings)
     error = None
+    transport = SocketTransport(path)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            bridge._main_dora(sock, config=config, shm_writer=writer)
+        bridge._main_dora(transport, config=config, shm_writer=writer)
     except Exception as exc:
         error = exc
     finally:
+        transport.close()
         writer.close()
         server.close()
     thread.join(timeout=5)

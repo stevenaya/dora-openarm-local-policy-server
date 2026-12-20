@@ -14,13 +14,11 @@
 
 """Node to communicate with a local policy server."""
 
-import contextlib
 from dataclasses import dataclass, field
 import dora
 import json
 import logging
 import pyarrow as pa
-import socket
 import tempfile
 import threading
 import time
@@ -30,9 +28,10 @@ from dora_openarm_local_policy_server.shm_ring import (
     SharedMemoryRingWriter,
 )
 from dora_openarm_local_policy_server import config as node_config
-from dora_openarm_local_policy_server.protocol import check_reply, parse_handshake
+from dora_openarm_local_policy_server.protocol import check_reply
 from dora_openarm_local_policy_server.session import Session
 from dora_openarm_local_policy_server.execution import accept_receipt, reset_execution
+from dora_openarm_local_policy_server.transport import open_transport
 
 
 LOGGER = logging.getLogger(__name__)
@@ -232,11 +231,8 @@ def _print_local_timing(
     *,
     prepared,
     reset,
-    json_request_ms,
+    exchange,
     t_send_start_ns,
-    t_request_sent_ns,
-    t_response_done_ns,
-    t_response_parsed_ns,
     t_loop_done_ns,
     outcome,
     request_period_ms,
@@ -245,8 +241,11 @@ def _print_local_timing(
     """Print where one observation's time went on the way to the model and back.
 
     ``outcome`` is None when Start or Stop came before the reply: nothing of
-    it was used.
+    it was used. ``prepare_input`` is the copy into the ring; ``write_flush``
+    is the sending, which for a model reached by HTTP includes the arrays.
     """
+    t_request_sent_ns, t_response_done_ns = exchange.sent_ns, exchange.answered_ns
+    t_response_parsed_ns = exchange.decoded_ns
     timing = (outcome or {}).get("timing") or {}
     metadata = (outcome or {}).get("metadata") or {}
     rows = (outcome or {}).get("timestamps_ns") or ()
@@ -260,8 +259,8 @@ def _print_local_timing(
         f"queued={(t_send_start_ns - prepared.ready_ns) / 1e6:.2f}ms "
         f"prepare_input={prepared.prepare_input_ms:.2f}ms "
         f"payload={prepared.written.bytes_written / (1024 * 1024):.2f}MiB "
-        f"json_request={json_request_ms:.2f}ms "
-        f"write_flush={(t_request_sent_ns - t_send_start_ns) / 1e6:.2f}ms "
+        f"json_request={(exchange.encoded_ns - t_send_start_ns) / 1e6:.2f}ms "
+        f"write_flush={(t_request_sent_ns - exchange.encoded_ns) / 1e6:.2f}ms "
         f"response_wait={(t_response_done_ns - t_request_sent_ns) / 1e6:.2f}ms "
         f"socket_rtt={(t_response_done_ns - t_send_start_ns) / 1e6:.2f}ms "
         f"json_response={(t_response_parsed_ns - t_response_done_ns) / 1e6:.2f}ms "
@@ -270,6 +269,7 @@ def _print_local_timing(
         f"reset={reset} "
         f"deadline={'yes' if 'takeover_deadline_ns' in metadata else 'no'} "
         f"dropped_stale={int(outcome is None)} "
+        f"answered={int(exchange.reply is not None)} "
         f"policy_input_read={_format_ms(timing.get('input_read_ms'))} "
         f"policy_predict={_format_ms(timing.get('predict_ms'))} "
         f"policy_total={_format_ms(timing.get('total_ms'))}",
@@ -285,34 +285,7 @@ def _send_status(node, value, message="", card=None):
     node.send_output("status", pa.array([value]), metadata)
 
 
-@contextlib.contextmanager
-def _connect_ready(sock, path, timeout, stopped):
-    """Wait for warmup and handshake on the connection used for inference."""
-    deadline = time.monotonic() + timeout
-    while not stopped.is_set():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"Policy startup timed out after {timeout}s: {path}")
-        sock.settimeout(remaining)
-        try:
-            sock.connect(path)
-            break
-        except (FileNotFoundError, ConnectionRefusedError):
-            stopped.wait(min(0.1, remaining))
-    else:
-        raise InterruptedError("Policy startup cancelled")
-    with sock.makefile("rw") as io:
-        io.write('{"ping": true}\n')
-        io.flush()
-        response = io.readline()
-        if not response:
-            raise ConnectionError("Policy server closed the readiness handshake")
-        handshake = parse_handshake(json.loads(response))
-        sock.settimeout(None)
-        yield io, handshake
-
-
-def _main_dora(sock, *, config, shm_writer):
+def _main_dora(transport, *, config, shm_writer):
     node = dora.Node()
     cond = threading.Condition()
     stopped = threading.Event()
@@ -402,8 +375,7 @@ def _main_dora(sock, *, config, shm_writer):
                 shared.active = False
                 shared.latest = None
                 cond.notify_all()
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+            transport.interrupt()
 
     reader = threading.Thread(
         target=reader_loop,
@@ -413,32 +385,29 @@ def _main_dora(sock, *, config, shm_writer):
     _send_status(node, "loading")
     reader.start()
     try:
-        with _connect_ready(sock, config.socket, config.start_timeout_sec, stopped) as (
-            io,
-            handshake,
-        ):
-            session = Session(config, handshake.card)
-            with cond:
-                if shared.error is not None:
-                    raise shared.error
-                if stopped.is_set():
-                    return
-                shm_writer.slot_count = handshake.shm_slot_count
-                reading.card = handshake.card
-                print(
-                    f"Policy model: {handshake.card.name}, "
-                    f"zero-copy input: {handshake.zero_copy_input}, "
-                    f"SHM slots: {shm_writer.slot_count}, takeover: {session.mode}, "
-                    f"prior: {handshake.card.wants_prior}",
-                    flush=True,
-                )
-                shared.ready = True
-                _send_status(node, "ready", card=handshake.card.raw)
-            _run_requests(node, io, cond, shared, stopped, session)
+        handshake = transport.handshake(config.start_timeout_sec, stopped)
+        session = Session(config, handshake.card)
+        with cond:
+            if shared.error is not None:
+                raise shared.error
+            if stopped.is_set():
+                return
+            shm_writer.slot_count = handshake.shm_slot_count
+            reading.card = handshake.card
+            print(
+                f"Policy model: {handshake.card.name}, "
+                f"zero-copy input: {handshake.zero_copy_input}, "
+                f"SHM slots: {shm_writer.slot_count}, takeover: {session.mode}, "
+                f"prior: {handshake.card.wants_prior}",
+                flush=True,
+            )
+            shared.ready = True
+            _send_status(node, "ready", card=handshake.card.raw)
+        _run_requests(node, transport, cond, shared, stopped, session)
     except Exception as exc:
         error = shared.error
         if stopped.is_set() and error is None:
-            return  # Normal shutdown can interrupt connect/readline.
+            return  # Normal shutdown can interrupt the handshake or a request.
         error = error or exc
         _send_status(node, "error", str(error))
         raise error
@@ -447,11 +416,12 @@ def _main_dora(sock, *, config, shm_writer):
         reader.join()
 
 
-def _run_requests(node, io, cond, shared, stopped, session):
+def _run_requests(node, transport, cond, shared, stopped, session):
     """Ask the model about the newest observation, at most ``infer_hz`` times a second."""
     last_request_sent_ns = None
     last_submit = None
     last_submit_attempt = None
+    unanswered = 0  # requests in a row that got no reply
     submit_interval = 1.0 / session.config.infer_hz
     while True:
         wait_start_ns = time.perf_counter_ns()
@@ -476,7 +446,9 @@ def _run_requests(node, io, cond, shared, stopped, session):
             resource = prepared.written.resource
             sequence = prepared.written.store["sequence"]
             shared.in_flight_resource = resource
-            shared.retained_resources[sequence] = resource
+            if transport.reads_ring:
+                # The model says when it is done with the slot.
+                shared.retained_resources[sequence] = resource
             receipts, shared.receipts = shared.receipts, []
             params = shared.params
         wait_done_ns = time.perf_counter_ns()
@@ -499,8 +471,6 @@ def _run_requests(node, io, cond, shared, stopped, session):
                 if shared.in_flight_resource == resource:
                     shared.in_flight_resource = None
             continue
-        json_start_ns = time.perf_counter_ns()
-        request_json = json.dumps(context.wire)
         send_start_ns = time.perf_counter_ns()
         request_period_ms = (
             None
@@ -509,35 +479,48 @@ def _run_requests(node, io, cond, shared, stopped, session):
         )
         last_submit = time.monotonic()
         last_submit_attempt = prepared.attempt_id
-        io.write(request_json + "\n")
-        io.flush()
-        request_sent_ns = time.perf_counter_ns()
-        last_request_sent_ns = request_sent_ns
-
-        response = io.readline()
-        response_done_ns = time.perf_counter_ns()
-        if not response:
-            raise ConnectionError("Policy server disconnected")
+        exchange = transport.ask(context.wire, prepared.written)
+        last_request_sent_ns = exchange.sent_ns
         received_ns = time.time_ns()
-        reply = json.loads(response)
-        response_parsed_ns = time.perf_counter_ns()
+        reply = exchange.reply
+
+        if reply is None:
+            unanswered += 1
+            if not stopped.is_set() and (unanswered == 1 or unanswered % 20 == 0):
+                LOGGER.warning(
+                    "The policy server gave no reply (%d in a row): %s",
+                    unanswered,
+                    exchange.error,
+                )
+        elif unanswered:
+            LOGGER.warning(
+                "The policy server answers again after %d lost requests", unanswered
+            )
+            unanswered = 0
 
         # None when Start, Stop or a new attempt came before the reply.
         outcome = None
         with cond:
-            # Releases still apply then, and when the model reports an error.
-            for released in reply.get("released") or ():
-                shared.retained_resources.pop(released, None)
-            check_reply(reply, context.request_id)
-            if shared.active and shared.attempt_id == prepared.attempt_id:
-                outcome = session.complete(context, reply, received_ns)
-                if outcome["actions"] is not None and (
-                    session.gated or context.restart
-                ):
-                    shared.unanswered_chunk = context.request_id
-                if _send_actions(node, outcome):
-                    session.sent(outcome)
-                _send_record(node, outcome, session.record_type)
+            current = shared.active and shared.attempt_id == prepared.attempt_id
+            if reply is None:
+                if current:
+                    outcome = session.unanswered(context, exchange.error, received_ns)
+                    _send_record(node, outcome, session.record_type)
+            else:
+                # Releases apply whatever became of the request, and when the
+                # model reports an error.
+                for released in reply.get("released") or ():
+                    shared.retained_resources.pop(released, None)
+                check_reply(reply, context.request_id)
+                if current:
+                    outcome = session.complete(context, reply, received_ns)
+                    if outcome["actions"] is not None and (
+                        session.gated or context.restart
+                    ):
+                        shared.unanswered_chunk = context.request_id
+                    if _send_actions(node, outcome):
+                        session.sent(outcome)
+                    _send_record(node, outcome, session.record_type)
         loop_done_ns = time.perf_counter_ns()
 
         with cond:
@@ -548,11 +531,8 @@ def _run_requests(node, io, cond, shared, stopped, session):
             _print_local_timing(
                 prepared=prepared,
                 reset=context.reset,
-                json_request_ms=(send_start_ns - json_start_ns) / 1e6,
+                exchange=exchange,
                 t_send_start_ns=send_start_ns,
-                t_request_sent_ns=request_sent_ns,
-                t_response_done_ns=response_done_ns,
-                t_response_parsed_ns=response_parsed_ns,
                 t_loop_done_ns=loop_done_ns,
                 outcome=outcome,
                 request_period_ms=request_period_ms,
@@ -571,11 +551,16 @@ def main():
         prefix="dora-openarm-local-policy-server", dir="/dev/shm"
     ) as shared_dir:
         shm_writer = SharedMemoryRingWriter(shared_dir)
-        print(f"Local policy input transport: {SHM_RING_TRANSPORT}", flush=True)
+        transport = open_transport(config, shm_writer)
+        print(
+            f"Policy model at {config.socket or config.url}; "
+            f"observations are staged in {SHM_RING_TRANSPORT}",
+            flush=True,
+        )
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                _main_dora(sock, config=config, shm_writer=shm_writer)
+            _main_dora(transport, config=config, shm_writer=shm_writer)
         finally:
+            transport.close()
             shm_writer.close()
 
 

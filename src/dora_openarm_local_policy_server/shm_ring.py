@@ -1,6 +1,7 @@
 """Application-owned shared-memory transport for policy observations."""
 
 from dataclasses import dataclass
+import contextlib
 import mmap
 import os
 import tempfile
@@ -238,6 +239,16 @@ class SharedMemoryRingWriter:
             resource=(SHM_RING_TRANSPORT, self.path, slot),
             bytes_written=payload_size,
         )
+
+    @contextlib.contextmanager
+    def slot_bytes(self, store):
+        """Lend the bytes of one written observation, in place, to send them on."""
+        base = store["slot"] * self.slot_size
+        with (
+            memoryview(self.mapping) as ring,
+            ring[base : base + store["payload_size"]] as view,
+        ):
+            yield view
 
     def close(self):
         """Close and unlink the application-owned ring."""

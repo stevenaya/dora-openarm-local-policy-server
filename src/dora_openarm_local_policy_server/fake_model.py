@@ -123,7 +123,19 @@ class FakeModel:
             "released": [],
         }
 
-    def _array(self, store, arrays, name):
+    def _array(self, store, arrays, name, payload=None):
+        item = next((item for item in arrays if item["name"] == name), None)
+        if item is None:
+            raise ValueError(f"obs.state.arrays has no {name!r}")
+        dtype, shape = np.dtype(item["dtype"]), tuple(item["shape"])
+        nbytes = int(np.prod(shape)) * dtype.itemsize
+        if not 0 <= item["offset"] <= store["payload_size"] - nbytes:
+            raise ValueError(f"array {name!r} lies outside the payload")
+        if payload is not None:
+            # The arrays came with the request.
+            if store["payload_size"] != len(payload):
+                raise ValueError("store: payload_size differs from the bytes sent")
+            return np.ndarray(shape, dtype, payload, offset=item["offset"]).copy()
         if store["ring_size"] != store["slot_count"] * store["slot_size"]:
             raise ValueError("store: ring_size must equal slot_count * slot_size")
         if not 0 <= store["slot"] < store["slot_count"]:
@@ -137,13 +149,6 @@ class FakeModel:
                     source.fileno(), store["ring_size"], access=mmap.ACCESS_READ
                 )
             self._path = store["path"]
-        item = next((item for item in arrays if item["name"] == name), None)
-        if item is None:
-            raise ValueError(f"obs.state.arrays has no {name!r}")
-        dtype, shape = np.dtype(item["dtype"]), tuple(item["shape"])
-        nbytes = int(np.prod(shape)) * dtype.itemsize
-        if not 0 <= item["offset"] <= store["payload_size"] - nbytes:
-            raise ValueError(f"array {name!r} lies outside the payload")
         offset = store["slot"] * store["slot_size"] + item["offset"]
         return np.ndarray(shape, dtype, self._mapping, offset=offset).copy()
 
@@ -159,15 +164,22 @@ class FakeModel:
         del self._seen[int(np.ceil(self.origin_lag)) + 1 :]
         return self._seen[min(int(np.ceil(self.origin_lag)), len(self._seen) - 1)]
 
-    def infer(self, request):
-        """Check one request against the protocol and return a reply."""
+    def infer(self, request, payload=None):
+        """Check one request against the protocol and return a reply.
+
+        ``payload`` holds the arrays when they were sent with the request.
+        """
         started = time.perf_counter()
         _exact("request", request, _REQUEST_KEYS, _REQUEST_REQUIRED)
         obs = request["obs"]
         _exact("obs", obs, _OBS_KEYS)
         if type(obs["t_ns"]) is not int or obs["t_ns"] <= 0:
             raise ValueError("obs.t_ns must be a positive integer")
-        _exact("obs.store", obs["store"], _STORE_KEYS)
+        _exact(
+            "obs.store",
+            obs["store"],
+            _STORE_KEYS if payload is None else {"payload_size"},
+        )
         for group in ("images", "state"):
             _exact(f"obs.{group}", obs[group], {"dt_ns", "arrays"})
             for item in obs[group]["arrays"]:
@@ -176,7 +188,7 @@ class FakeModel:
             raise ValueError("obs.images has cameras although the card asks for none")
         if [item["name"] for item in obs["state"]["arrays"]] != ["qpos"]:
             raise ValueError("obs.state must hold exactly the field qpos")
-        position = self._array(obs["store"], obs["state"]["arrays"], "qpos")
+        position = self._array(obs["store"], obs["state"]["arrays"], "qpos", payload)
         history = obs["state"]["dt_ns"]
         if (
             len(history) != len(position)
@@ -223,7 +235,7 @@ class FakeModel:
                 name: (actions if name == "qpos" else -actions).tolist()
                 for name in self.fields
             },
-            "released": [obs["store"]["sequence"]],
+            "released": [] if payload is not None else [obs["store"]["sequence"]],
             "debug": {
                 "timing": {
                     "input_read_ms": 0.0,

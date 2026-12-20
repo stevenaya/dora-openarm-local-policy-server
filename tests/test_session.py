@@ -572,6 +572,29 @@ def test_reset_is_resent_until_a_reply_is_completed(ring):
     assert not rig.prepare(T0 + 3).reset
 
 
+def test_a_request_without_a_reply_changes_nothing_but_the_record(ring):
+    """The wait for a reply that never came is not a measured delay, and the reset stays due."""
+    rig = Rig(ring, FakeModel(horizon=3))
+    rig.start()
+    estimate = rig.session.delay.value_ns
+    lost = rig.prepare(T0 + 100 * MS)
+    outcome = rig.session.unanswered(lost, "TimeoutError: timed out", T0 + 10_000 * MS)
+    assert outcome["actions"] is None and rig.session.delay.value_ns == estimate
+    row = pa.array([outcome["record"]], type=rig.session.record_type).to_pylist()[0]
+    assert row["reply"] is None and row["decision"] == {
+        "restart": False,
+        "no_request_reason": None,
+        "discard_reason": "no reply: TimeoutError: timed out",
+    }
+    assert row["observation"]["timestamp_ns"] == T0 + 100 * MS
+
+    fresh = Rig(ring, FakeModel(horizon=3))
+    first = fresh.prepare(T0)
+    fresh.session.unanswered(first, "ConnectionRefusedError", T0 + MS)
+    again = fresh.prepare(T0 + 1)
+    assert again.reset and again.restart
+
+
 def test_restart_is_repeated_until_the_executor_has_adopted_a_chunk(ring):
     """An empty reply, an unpublished one or an unanswered one leaves the arm at rest."""
     rig = Rig(ring, FakeModel(horizon=3))

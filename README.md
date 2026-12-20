@@ -1,12 +1,14 @@
 # dora-openarm-local-policy-server
 
 OpenArm's caller-side policy control. The node keeps the latest observation,
-paces requests, talks to a model process over a Unix socket, and decides
+paces requests, talks to a model over a Unix socket or HTTP, and decides
 everything about execution: resets, when a new chunk takes over, which rows go
 to the executor, and what the model is shown of the trajectory being executed.
 The model only predicts.
 
-- Observations travel through a shared-memory ring; JSON carries their description.
+- For a model on this machine (`socket`) observations travel through a
+  shared-memory ring and JSON carries their description; for a model on another
+  machine (`url`) the same bytes follow the JSON in an HTTP request.
 - Settings come from the experiment file's `policy_node` section, passed whole
   as JSON in `POLICY_NODE`.
 - The node neither blends nor filters commands; that remains in the executor.

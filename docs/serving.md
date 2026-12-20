@@ -13,7 +13,8 @@ request. The model only predicts: it returns its full chunk of actions.
 | `session.py` | reset, restart, takeover, prior and window decisions; the record |
 | `execution.py` | executor receipts and the gate that waits for them |
 | `shm_ring.py` | observation arrays in a shared-memory ring |
-| `main.py` | Dora inputs/outputs and the socket loop |
+| `transport.py` | how a request reaches the model: a local socket, or HTTP |
+| `main.py` | Dora inputs/outputs and the request loop |
 | `fake_model.py` | a stand-in model for running the node without a real one |
 
 ## Settings
@@ -25,8 +26,10 @@ variables and no command-line options.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `socket` | required | Unix socket of the model process |
+| `socket` | one of the two | Unix socket of a model process on this machine |
+| `url` | one of the two | `http://` or `https://` address of a model on another machine |
 | `start_timeout_sec` | 600 | how long to wait for the model to become ready |
+| `request_timeout_sec` | 10 | `url` only: a request not answered within this is given up |
 | `inference_mode` | `async` | `async` or `stop-and-go` |
 | `infer_hz` | 10 | upper bound on request rate |
 | `playback_rate` | 1.0 | how fast the model's rows are played: 1 as the model timed them, 0.5 at half speed (interval between rows = model interval / this) |
@@ -45,11 +48,25 @@ is sent as it is (empty when the observation has none).
 
 ## Connection and handshake
 
-One long-lived Unix socket, one JSON object per line, one request in flight. The
-connection is the session: a disconnect resets the model, there is no reconnect
-or replay. Images and state travel only through the shared-memory ring.
+The model is named by `socket` or by `url`. Requests, replies and the handshake
+are the same JSON either way; what differs is where the arrays are and what
+happens when no reply comes.
 
-The node sends `{"ping": true}` and waits for
+**`socket`**: one long-lived Unix socket, one JSON object per line, one request
+in flight. The connection is the session: a disconnect resets the model, there
+is no reconnect or replay. Images and state stay in the shared-memory ring, and
+the model reads them there.
+
+**`url`**: one HTTP(S) connection, kept open and reopened when it breaks. `GET`
+answers the handshake; a `POST` carries the request line, a newline and then
+the bytes of the observation's ring slot (see [Request](#request)). The reply
+body is the reply JSON. The node sends the token in the environment variable
+`OPENARM_POLICY_TOKEN`, when set, as `Authorization: Bearer …`; it is not a
+setting, so it is in no experiment file. `https` certificates are checked
+against the system's. Images are sent as they are, uncompressed. One service
+answers one robot.
+
+Over the socket the node sends `{"ping": true}`, over HTTP a `GET`, and waits for
 
 ```json
 {"ready": true, "protocol": 4, "card": {...}, "zero_copy_input": false,
@@ -57,7 +74,9 @@ The node sends `{"ping": true}` and waits for
 ```
 
 Any other protocol number, a missing card, or `ready` other than true stops the
-node with an error status. Once ready, the node publishes the `ready` status
+node with an error status. Over HTTP the node keeps asking while the service is
+unreachable or answers 503, until `start_timeout_sec`; any other refusal (a
+wrong token, for one) stops it at once. Once ready, the node publishes the `ready` status
 with the card as JSON text in the metadata key `model_card`, for whoever
 records the run. The node itself writes no file.
 
@@ -149,6 +168,10 @@ camera sent and the state fields the card lists into one ring slot.
   uses its defaults. The model checks them against its card; a name it did not
   declare or an invalid value is an error reply.
 - `meta` is for logs — a model must not depend on it.
+- `obs.store` names the ring slot the arrays lie in, and every array's `offset`
+  counts from the start of that slot. Over HTTP the slot's bytes follow the
+  request line in the same body and `store` is only `{"payload_size": N}`: the
+  `N` bytes after the newline, with the same offsets.
 
 ## Reply
 
@@ -169,13 +192,23 @@ camera sent and the state fields the card lists into one ring slot.
   actions. A model whose card declares `origin_lag` must give it with every
   reply that has actions; others may leave it out.
 - `released` lists the ring sequences the model no longer needs; it is honoured
-  even when the actions are discarded or the reply is an error.
+  even when the actions are discarded or the reply is an error. Over HTTP it is
+  empty: the model has its own copy.
 - `debug.timing` has exactly these three numbers, measured by the model-side
   runtime for every model alike. Whatever a model measures or wants to note
   itself goes into `debug.log`.
 
-An error reply is `{"error": "text"}` with optional `id` and `released`; the
-node stops with that text as its status. There is no inference timeout.
+An error reply is `{"error": "text"}` with optional `id` and `released` (HTTP
+status 400); the node stops with that text as its status.
+
+Over the socket there is no inference timeout. Over HTTP a request that gets no
+reply — `request_timeout_sec` passed, the connection failed, or the service
+answered anything but 200 or 400 — is given up: nothing is executed for that
+observation, the running plan goes on, and the next observation is asked about
+as usual, so the arm stops at the end of its plan if no reply comes until then
+and starts again with the first one that does. A reset that was due stays due,
+and the delay estimate is not touched. The node logs a warning for the first
+lost request, every twentieth in a row, and when replies come again.
 
 ## Scheduling
 
@@ -333,6 +366,12 @@ switches modes.
 
 ## Shared-memory ring
 
+Every observation is first copied into a ring slot, whichever way it is then
+sent; over HTTP the slot is the buffer the request body is sent from, and it is
+free again once the request is over. The transport log line shows both steps:
+`prepare_input` is the copy into the ring, `write_flush` the sending (with the
+arrays, over HTTP), `response_wait` the wait for the reply.
+
 The slot count comes from the handshake. Pending, in-flight and model-retained
 slots are protected; a slot is reused only after its sequence was listed in
 `released`. Sequence numbers count writes. Payload capacity is fixed by the
@@ -375,7 +414,7 @@ is null.
 | | `policy` | `{input_read_ms, predict_ms, total_ms}` | the reply's `debug.timing` |
 | `decision` | `restart` | bool | the request was a restart |
 | | `no_request_reason` | string | set on a wait row only |
-| | `discard_reason` | string | why a reply's actions were not executed: `the reply has no actions`, `policy_now_ns is not after the end of the previous plan` |
+| | `discard_reason` | string | why nothing was executed for a request: `the reply has no actions`, `policy_now_ns is not after the end of the previous plan`, or `no reply: …` (HTTP only; `reply` and `timing.policy` are then null and `received_ns` is when the node gave up) |
 | `reply` | `chunk_id` | string | the request id |
 | | `policy_now_ns` | int64 | as the model gave it |
 | | `window_start` | int64 | first row handed to the executor; null when discarded |

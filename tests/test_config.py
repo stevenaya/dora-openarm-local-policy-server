@@ -31,7 +31,13 @@ def test_defaults_and_values():
 @pytest.mark.parametrize(
     "values",
     [
-        {},  # socket is required
+        {},  # the model has to be named
+        # By one address, not two.
+        {"socket": "s", "url": "http://model:8000"},
+        {"url": "model:8000"},
+        # Only a request sent over the network is given up on.
+        {"socket": "s", "request_timeout_sec": 5.0},
+        {"url": "http://model:8000", "request_timeout_sec": 0},
         {"socket": "s", "infer-hz": 10},  # wrong key name
         {"socket": "s", "infer_hz": "fast"},  # wrong type
         {"socket": "s", "infer_hz": "10"},  # a number written as text
@@ -53,6 +59,16 @@ def test_invalid_settings_stop_startup(values):
     """Stop at startup on a missing, misspelt, mistyped or out-of-range key."""
     with pytest.raises(SystemExit, match="POLICY_NODE"):
         load(**values)
+
+
+def test_a_model_reached_by_http():
+    """``url`` names the model instead of ``socket``; its requests have a timeout."""
+    settings = load(url="https://model.example:8443/policy")
+    assert settings.socket is None and settings.request_timeout_sec == 10
+    assert (
+        load(url="http://model:8000", request_timeout_sec=2.5).request_timeout_sec
+        == 2.5
+    )
 
 
 def test_not_an_object():

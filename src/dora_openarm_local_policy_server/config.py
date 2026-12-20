@@ -21,8 +21,15 @@ class Config(BaseModel):
         extra="forbid", strict=True, frozen=True, allow_inf_nan=False
     )
 
-    socket: str
+    # Where the model is; exactly one of the two. ``socket``: a model on this
+    # machine, which reads the arrays from shared memory. ``url``: a model
+    # reached by HTTP(S), which is sent them with every request.
+    socket: str | None = None
+    url: str | None = None
     start_timeout_sec: float = Field(600.0, gt=0)
+    # ``url`` only: a request not answered within this is given up; the arm
+    # goes on with what it has.
+    request_timeout_sec: float = Field(10.0, gt=0)
     inference_mode: Literal["async", "stop-and-go"] = "async"
     infer_hz: float = Field(10.0, gt=0)
     # Rows executed less than this long after the model's observation are left out.
@@ -50,6 +57,16 @@ class Config(BaseModel):
     # How much older than its timestamp the observation is taken to be: row 0 is
     # placed this long before the observation time. For delays nothing measures.
     observation_delay_ms: float = 0.0
+
+    @model_validator(mode="after")
+    def _one_model_address(self):
+        if (self.socket is None) == (self.url is None):
+            raise ValueError("name the model by exactly one of socket and url")
+        if self.url is not None and not self.url.startswith(("http://", "https://")):
+            raise ValueError("url must start with http:// or https://")
+        if self.url is None and "request_timeout_sec" in self.model_fields_set:
+            raise ValueError("request_timeout_sec only applies to url; remove it")
+        return self
 
     @model_validator(mode="after")
     def _stop_and_go_window(self):

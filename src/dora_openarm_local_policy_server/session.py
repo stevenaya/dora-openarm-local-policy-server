@@ -28,8 +28,10 @@ def record_type(card):
 
     What the model was shown, what the node decided and what came back, each
     in its own struct. Fixed types, so a column never changes type between
-    requests. A row whose ``reply`` is null is the start of a wait: the first
-    observation for which no request was sent.
+    requests. A row whose ``reply`` is null has no reply: the start of a wait
+    (the first observation for which no request was sent, with
+    ``no_request_reason``), or a request the model did not answer (with
+    ``discard_reason``).
     """
     actions = pa.list_(
         pa.struct(
@@ -101,7 +103,7 @@ def record_type(card):
                     ]
                 ),
             ),
-            # Null when no request was sent. ``actions`` is the whole reply;
+            # Null when no request was sent or none answered. ``actions`` is the whole reply;
             # the window says which of its rows went to the executor.
             (
                 "reply",
@@ -605,6 +607,37 @@ class Session:
                 takeover.frozen,
             )
         return response
+
+    def unanswered(self, context, why, received_ns):
+        """Record a request that got no reply: nothing is executed for it.
+
+        The running plan goes on and the next observation is asked about as if
+        this one had not been. The model may not have seen the request, so a
+        reset stays due; and the time waited says nothing about the delay of
+        a reply, so the estimate is left alone.
+        """
+        discard = f"no reply: {why}"
+        LOGGER.info("Chunk %s is not executed: %s", context.request_id, discard)
+        return {
+            "actions": None,
+            "timestamps_ns": [],
+            "metadata": {},
+            "timing": None,
+            "record": {
+                "observation": context.observation,
+                "prior": context.prior,
+                "timing": {
+                    "observation_received_ns": context.received_ns,
+                    "sent_ns": context.sent_ns,
+                    "received_ns": received_ns,
+                    "delay_estimate_ns": context.delay_estimate_ns,
+                    "expected_takeover_ns": context.takeover.expected_ns,
+                },
+                "decision": {"restart": context.restart, "discard_reason": discard},
+            },
+            "record_metadata": _record_metadata(context.metadata),
+            "sent_ns": context.sent_ns,
+        }
 
     def _row_offsets(self, reply_dt_ns, rows):
         """Execution-time offset of every row from the observation time; a reply's own win."""
