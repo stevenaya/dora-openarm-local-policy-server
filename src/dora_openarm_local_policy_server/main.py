@@ -47,6 +47,20 @@ OBSERVER_CONFIG_TYPE = pa.struct(
         ("cameras", pa.list_(pa.string())),
         ("image_history_dt_ns", pa.list_(pa.int64())),
         ("state_history_dt_ns", pa.list_(pa.int64())),
+        (
+            "resize",
+            pa.list_(
+                pa.struct(
+                    [
+                        ("camera", pa.string()),
+                        ("source", pa.list_(pa.int64())),
+                        ("crop", pa.list_(pa.int64())),
+                        ("size", pa.list_(pa.int64())),
+                        ("interpolation", pa.string()),
+                    ]
+                )
+            ),
+        ),
     ]
 )
 
@@ -271,7 +285,7 @@ def _send_record(node, outcome, record_type):
 
 
 def _send_observer_config(node, card, attempt_id):
-    """Tell the observer what the model reads in this attempt: the cameras and both histories."""
+    """Tell the observer what the model reads in this attempt: cameras, histories, resizing."""
     node.send_output(
         "observer_config",
         pa.array(
@@ -280,6 +294,10 @@ def _send_observer_config(node, card, attempt_id):
                     "cameras": None if card.cameras is None else list(card.cameras),
                     "image_history_dt_ns": list(card.image_history_dt_ns),
                     "state_history_dt_ns": list(card.state_history_dt_ns),
+                    "resize": [
+                        {"camera": camera, **item}
+                        for camera, item in card.resize.items()
+                    ],
                 }
             ],
             type=OBSERVER_CONFIG_TYPE,

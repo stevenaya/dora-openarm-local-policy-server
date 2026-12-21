@@ -128,8 +128,11 @@ Nothing else of the observation metadata is passed on.
 ### 1.5 `observer_config` output
 
 The observer sends nothing until it has the node's `observer_config`: one Arrow
-row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns}`
-taken from the card. The node publishes it at every Start, with that Start's `episode_attempt_id`
+row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns, resize}`
+taken from the card. `resize` lists, for each camera the card's
+`observation.images.resize` names, `{camera, source, crop, size, interpolation}`
+as the card gives them; the observer cuts and resizes that camera's images
+before it sends them. The node publishes it at every Start, with that Start's `episode_attempt_id`
 in the metadata; the observer sends observations only while the config it holds
 is the one for its last Start, so each episode's observations are what that
 episode's model reads.
@@ -261,7 +264,9 @@ records the run. The node itself writes no file.
 ```json
 {"protocol": 5, "name": "…", "version": null, "checkpoint": null,
  "observation": {
-   "images": {"cameras": ["camera_ceiling"], "history_dt_ns": [-100000000, 0], "size": [224, 224]},
+   "images": {"cameras": ["camera_ceiling"], "history_dt_ns": [-100000000, 0],
+              "resize": {"camera_ceiling": {"source": [960, 600], "crop": [8, 0, 951, 600],
+                                            "size": [352, 224], "interpolation": "area"}}},
    "state": {"fields": ["qpos"], "history_dt_ns": [0],
              "parts": [{"name": "right", "size": 8}, {"name": "left", "size": 8}]}},
  "action": {"fields": ["qpos"],
@@ -274,6 +279,11 @@ records the run. The node itself writes no file.
 - `observation.images.cameras`: the cameras the model reads; null = every camera.
   `history_dt_ns` (here and for the state): the times of the rows the model
   wants, relative to the observation, increasing and ending at 0.
+- `observation.images.resize`: for a camera named here, every frame must be
+  `source` pixels (width, height); the observer cuts out `crop` (x0, y0, x1, y1
+  in source pixels) and resizes it to `size` (width, height) with OpenCV's
+  `INTER_AREA` (`"area"`) or `INTER_LINEAR` (`"linear"`). The model receives
+  images that are already its input. A camera not named arrives as captured.
 - `observation.state.fields`: the state fields the model reads, by the arm's own
   names (`qpos`, `qvel`, …). `parts` says what a state vector is made of; the
   node checks it, and `action.parts`, against what the observation reports.

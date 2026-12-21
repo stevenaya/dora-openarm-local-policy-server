@@ -11,6 +11,7 @@ import pytest
 
 from conftest import make_metadata, make_observation, receipt_for, receipt_message
 from dora_openarm_local_policy_server import main as bridge
+from dora_openarm_local_policy_server import protocol
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel, serve_connection
 from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
@@ -136,6 +137,7 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
             "cameras": [],
             "image_history_dt_ns": [0],
             "state_history_dt_ns": [-50_000_000, 0],
+            "resize": [],
         }
     ]
 
@@ -200,6 +202,45 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
         if name == "status" and values[0].as_py() == "ready"
     )
     assert json.loads(ready["model_card"])["action"]["horizon"] == 5
+
+
+def test_the_observer_config_carries_the_cards_resizing():
+    """What the card says about cutting and resizing a camera reaches the observer as it is."""
+
+    class Outputs:
+        def __init__(self):
+            self.sent = []
+
+        def send_output(self, name, value, metadata):
+            self.sent.append((name, value, metadata))
+
+    reply = FakeModel().handshake()
+    reply["card"]["observation"]["images"] = {
+        "cameras": ["camera_head_left", "camera_ceiling"],
+        "history_dt_ns": [0],
+        "resize": {
+            "camera_head_left": {
+                "source": [1280, 720],
+                "crop": [32, 18, 1248, 702],
+                "size": [320, 224],
+                "interpolation": "linear",
+            }
+        },
+    }
+    card = protocol.parse_handshake(reply).card
+    node = Outputs()
+    bridge._send_observer_config(node, card, "attempt")
+    ((name, value, metadata),) = node.sent
+    assert name == "observer_config" and metadata["episode_attempt_id"] == "attempt"
+    assert value.to_pylist()[0]["resize"] == [
+        {
+            "camera": "camera_head_left",
+            "source": [1280, 720],
+            "crop": [32, 18, 1248, 702],
+            "size": [320, 224],
+            "interpolation": "linear",
+        }
+    ]
 
 
 def test_model_error_text_reaches_the_status(monkeypatch, tmp_path):

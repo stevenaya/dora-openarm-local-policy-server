@@ -102,7 +102,7 @@ class FakeModel:
             "version": None,
             "checkpoint": None,
             "observation": {
-                "images": {"cameras": [], "history_dt_ns": [0], "size": None},
+                "images": {"cameras": [], "history_dt_ns": [0], "resize": {}},
                 "state": {
                     "fields": ["qpos"],
                     "history_dt_ns": self.state_history_dt_ns,

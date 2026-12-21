@@ -22,6 +22,8 @@ class Card:
     # What the model reads.
     cameras: tuple | None = None  # None: every camera
     image_history_dt_ns: tuple = (0,)
+    # Camera -> {source, crop, size, interpolation}: how the observer prepares its images.
+    resize: dict = field(default_factory=dict)
     state_fields: tuple = ("qpos",)
     state_history_dt_ns: tuple = (0,)
     state_parts: tuple = (("right", 8), ("left", 8))
@@ -88,6 +90,66 @@ def _parts(name, values):
     return parts
 
 
+# OpenCV resize algorithms the observer applies.
+INTERPOLATIONS = ("area", "linear")
+
+
+def _ints(name, values, count):
+    if (
+        not isinstance(values, list)
+        or len(values) != count
+        or any(type(value) is not int for value in values)
+    ):
+        raise RuntimeError(f"Model card {name} must be {count} integers")
+    return values
+
+
+def _resize(raw, cameras):
+    """Read ``observation.images.resize``: camera -> how its images are cut and resized."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RuntimeError(
+            "Model card observation.images.resize must map cameras to a resize"
+        )
+    resize = {}
+    for camera, item in raw.items():
+        name = f"observation.images.resize.{camera}"
+        if not isinstance(camera, str) or (
+            cameras is not None and camera not in cameras
+        ):
+            raise RuntimeError(
+                f"Model card {name}: the model does not read this camera"
+            )
+        if not isinstance(item, dict) or set(item) != {
+            "source",
+            "crop",
+            "size",
+            "interpolation",
+        }:
+            raise RuntimeError(
+                f"Model card {name} must have exactly source, crop, size and interpolation"
+            )
+        width, height = _ints(f"{name}.source", item["source"], 2)
+        x0, y0, x1, y1 = _ints(f"{name}.crop", item["crop"], 4)
+        size = _ints(f"{name}.size", item["size"], 2)
+        if width < 1 or height < 1 or min(size) < 1:
+            raise RuntimeError(f"Model card {name}: source and size must be positive")
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise RuntimeError(f"Model card {name}.crop must lie within the source")
+        if item["interpolation"] not in INTERPOLATIONS:
+            raise RuntimeError(
+                f"Model card {name}.interpolation must be one of {list(INTERPOLATIONS)}"
+            )
+        resize[camera] = {
+            "source": list(item["source"]),
+            "crop": list(item["crop"]),
+            "size": list(size),
+            "interpolation": item["interpolation"],
+        }
+    return resize
+
+
 def parse_card(raw):
     """Validate the declarations the node depends on."""
     if not isinstance(raw, dict):
@@ -149,6 +211,7 @@ def parse_card(raw):
         image_history_dt_ns=_history(
             "observation.images.history_dt_ns", images.get("history_dt_ns")
         ),
+        resize=_resize(images.get("resize"), cameras),
         state_fields=state_fields,
         state_history_dt_ns=_history(
             "observation.state.history_dt_ns", state.get("history_dt_ns")

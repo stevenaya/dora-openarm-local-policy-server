@@ -35,6 +35,40 @@ def test_handshake_reads_card_declarations():
     assert shake.shm_slot_count == 3 and shake.zero_copy_input is False
 
 
+HEAD = {
+    "source": [1280, 720],
+    "crop": [23, 0, 1257, 720],
+    "size": [384, 224],
+    "interpolation": "area",
+}
+
+
+def test_card_says_how_each_camera_is_resized():
+    """The node passes on, unchanged, how the model wants a camera cut and resized."""
+    reply = card_with(
+        ("observation", "images"),
+        {
+            "cameras": ["camera_head_left", "camera_ceiling"],
+            "history_dt_ns": [0],
+            "resize": {"camera_head_left": HEAD},
+        },
+    )
+    card = protocol.parse_handshake(reply).card
+    assert card.resize == {"camera_head_left": HEAD}
+    images = {"cameras": ["camera_head_left"], "history_dt_ns": [0]}
+    for item, message in (
+        ({**HEAD, "crop": [0, 0, 1281, 720]}, "within the source"),
+        ({**HEAD, "interpolation": "cubic"}, "interpolation"),
+        ({**HEAD, "size": [384.0, 224]}, "integers"),
+        ({key: value for key, value in HEAD.items() if key != "source"}, "exactly"),
+    ):
+        bad = card_with(
+            ("observation", "images"), {**images, "resize": {"camera_head_left": item}}
+        )
+        with pytest.raises(RuntimeError, match=message):
+            protocol.parse_handshake(bad)
+
+
 def card_with(path, value):
     """Build the stand-in model handshake with one card entry replaced."""
     reply = copy.deepcopy(FakeModel().handshake())
@@ -75,6 +109,11 @@ def test_handshake_rejections():
         (("observation", "state", "history_dt_ns"), [-100], "end at 0"),
         (("observation", "images", "history_dt_ns"), [0, -100, 0], "end at 0"),
         (("observation", "state", "parts"), [{"name": "right"}], "state.parts"),
+        (
+            ("observation", "images", "resize"),
+            {"camera_ceiling": HEAD},
+            "does not read",
+        ),
     ):
         with pytest.raises(RuntimeError, match=message):
             protocol.parse_handshake(card_with(path, value))
