@@ -551,7 +551,7 @@ is null.
 | `observation` | `id` | int64 | the observer's count; it rises from Start to Stop |
 | | `timestamp_ns` | int64 | when the observer assembled the observation |
 | | `prompt` | string | task text sent to the model |
-| | `image_timestamps_ns` | list of int64 | when the observer sampled each image row, oldest first; the last equals `timestamp_ns`, and each minus `timestamp_ns` is the `dt_ns` the model was sent |
+| | `image_timestamps_ns` | list of int64 | the time each image row asks for, oldest first; the last equals `timestamp_ns`, and each minus `timestamp_ns` is the `dt_ns` the model was sent. When each camera's frame was taken is in `image_source_timestamps` |
 | | `state_timestamps_ns` | list of int64 | the same for the state rows |
 | | `image_source_timestamps` | string | JSON `{camera: [ns per image row]}`: the source time of every frame shown |
 | | `state_source_timestamps` | string | JSON `{arm: [ns per state row]}` |

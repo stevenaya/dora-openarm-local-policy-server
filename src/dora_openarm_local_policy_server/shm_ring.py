@@ -24,8 +24,8 @@ class ShmWriteResult:
     store: dict  # where the bytes are: the ring file and this observation's slot
     images: dict  # {camera: {dtype, shape, offset within the slot}}
     state: dict  # the same for every state field the model reads
-    image_timestamps_ns: list  # snapshot time of every image row
-    state_timestamps_ns: list  # snapshot time of every state row
+    image_timestamps_ns: list  # the time every image row asks for
+    state_timestamps_ns: list  # the time every state row asks for
     # Per-row source times, {camera: [ns, ...]} and {arm: [ns, ...]}.
     image_source_timestamps: dict
     state_source_timestamps: dict

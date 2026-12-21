@@ -1,0 +1,5 @@
+dora-rs>=0.3.9
+msgpack
+numpy
+pyarrow
+pydantic>=2
