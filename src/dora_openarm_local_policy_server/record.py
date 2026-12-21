@@ -45,6 +45,10 @@ def record_type(card):
                         ("id", pa.int64()),
                         ("timestamp_ns", pa.int64()),
                         ("prompt", pa.string()),
+                        # When the observer sampled each row, oldest first; the
+                        # last is timestamp_ns. The model's dt_ns is the difference.
+                        ("image_timestamps_ns", pa.list_(pa.int64())),
+                        ("state_timestamps_ns", pa.list_(pa.int64())),
                         # JSON text: {camera: [ns per image row]}, {arm: [ns per state row]}.
                         ("image_source_timestamps", pa.string()),
                         ("state_source_timestamps", pa.string()),
@@ -134,6 +138,8 @@ def observation(written, observation_ns):
         "id": written.observation_id,
         "timestamp_ns": observation_ns,
         "prompt": written.prompt or "",
+        "image_timestamps_ns": list(written.image_timestamps_ns),
+        "state_timestamps_ns": list(written.state_timestamps_ns),
         "image_source_timestamps": text(written.image_source_timestamps),
         "state_source_timestamps": text(written.state_source_timestamps),
     }

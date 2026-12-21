@@ -609,6 +609,9 @@ def test_record_of_every_reply(ring):
         "id": 1,
         "timestamp_ns": T0,
         "prompt": "task",
+        # When the observer sampled each row: what the history is chosen by.
+        "image_timestamps_ns": [T0],
+        "state_timestamps_ns": [T0],
         # The observer's own per-row source times, as JSON text.
         "image_source_timestamps": "{}",
         "state_source_timestamps": json.dumps(

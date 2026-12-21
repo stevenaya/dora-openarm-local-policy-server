@@ -187,6 +187,9 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
     (row,) = record.to_pylist()
     assert row["reply"]["chunk_id"] == request["id"]
     assert row["observation"]["timestamp_ns"] == T0 and row["observation"]["id"] == 1
+    # The record keeps when each history row was sampled, the two tables apart.
+    assert row["observation"]["image_timestamps_ns"] == [T0]
+    assert row["observation"]["state_timestamps_ns"] == [T0 - 50_000_000, T0]
     assert T0 < row["timing"]["observation_received_ns"] <= row["timing"]["sent_ns"]
     assert row["timing"]["sent_ns"] <= row["timing"]["received_ns"]
     assert len(row["reply"]["actions"]) == 5 and row["reply"]["window_rows"] == 3
