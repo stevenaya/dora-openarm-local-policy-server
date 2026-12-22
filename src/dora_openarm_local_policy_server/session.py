@@ -195,7 +195,7 @@ class Session:
             self.rest_ns, self.wait_reason, self._unasked = 0, None, None
             self._awaiting_receipt.clear()
         self._check_parts(metadata)
-        observation_ns = int(metadata["timestamp"])
+        observation_ns = int(metadata["reference_timestamp_ns"])
         observation = record.observation(written, observation_ns)
 
         sent_ns = self.clock()

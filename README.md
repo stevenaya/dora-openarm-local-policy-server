@@ -80,7 +80,7 @@ variables and no command-line options.
 | `takeover_margin_ms` | 10 | added to the delay estimate for the expected takeover |
 | `rtc_takeover_tolerance_ms` | 0 | models with a prior, `aligned` only: a chunk the executor would take over later than this after the expected takeover is rejected; null = only the end of the running plan limits the takeover |
 | `rtc_manual_frozen_ms` | null | models with a prior, `async` only: take the chunk to take over this long after the time its rows count from, instead of estimating that from the measured delay |
-| `observation_delay_ms` | 0 | how much older than its timestamp the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
+| `observation_delay_ms` | 0 | how much older than its reference time the observation is taken to be (camera, transport and assembly delays that nothing measures); row 0 is placed this long before the observation time |
 | `action_skip_ms` | 0 | rows executed less than this long after the model's observation are left out |
 | `action_window_size` | null | rows to execute; null = the rest of the chunk |
 | `request_log_every` | 1 | console line for every Nth request; 0 = silent |

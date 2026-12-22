@@ -302,7 +302,7 @@ def _send_observer_config(node, card, attempt_id):
             ],
             type=OBSERVER_CONFIG_TYPE,
         ),
-        {"timestamp": time.time_ns(), "episode_attempt_id": attempt_id},
+        {"episode_attempt_id": attempt_id},
     )
 
 
@@ -357,7 +357,7 @@ def _print_local_timing(
 
 
 def _send_status(node, value, message="", card=None):
-    metadata = {"timestamp": time.time_ns(), "message": message}
+    metadata = {"message": message}
     if card is not None:
         # The model card as the model sent it, for whoever records the run.
         metadata["model_card"] = json.dumps(card, separators=(",", ":"))

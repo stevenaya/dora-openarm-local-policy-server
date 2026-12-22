@@ -80,7 +80,7 @@ Metadata the node reads:
 | Key | Meaning |
 | --- | --- |
 | `episode_attempt_id` | The episode the observation was taken in, see [section 5](#5-episodes-and-scheduling). |
-| `timestamp` | The observation time, sent to the model as `obs.t_ns`. |
+| `reference_timestamp_ns` | The observation time, sent to the model as `obs.t_ns`. |
 | `state_parts`, `state_part_sizes` | What a state vector is made of. They have to equal the card's `observation.state.parts` and `action.parts`; otherwise the node stops with an error. |
 | `episode_number` | Optional; passed to the model in `meta` for its logs. |
 
@@ -139,8 +139,7 @@ episode's model reads.
 
 ### 1.6 `status` output
 
-The value is a one-element string array; the metadata has `timestamp` and
-`message`.
+The value is a one-element string array; the metadata has `message`.
 
 | Value | When | Metadata |
 | --- | --- | --- |

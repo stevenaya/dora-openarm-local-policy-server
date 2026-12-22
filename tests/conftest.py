@@ -91,7 +91,7 @@ def make_observation(
 def make_metadata(timestamp, **extra):
     """Observer metadata for an observation assembled at ``timestamp``."""
     return {
-        "timestamp": timestamp,
+        "reference_timestamp_ns": timestamp,
         "episode_number": 3,
         "episode_attempt_id": "attempt",
         "state_parts": list(PARTS),
