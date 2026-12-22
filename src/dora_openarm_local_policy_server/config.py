@@ -1,25 +1,20 @@
-"""Policy-node settings: one JSON object in the ``POLICY_NODE`` environment variable.
+"""Policy-node settings: arguments ``--name``, variables ``POLICY_NAME``, or the experiment file.
 
-The launcher passes the experiment file's ``policy_node`` section through
-unchanged. Unknown keys and wrong types fail here, at startup.
+Unknown keys and wrong types fail at startup.
 """
 
-import json
-import os
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import Field, model_validator
+from pydantic_settings import SettingsConfigDict
 
-ENV_VAR = "POLICY_NODE"
+from .settings import NodeSettings
 
 
-class Config(BaseModel):
+class Config(NodeSettings):
     """Everything the policy node can be told from outside."""
 
-    # strict: "10" is not a number and "yes" is not a boolean.
-    model_config = ConfigDict(
-        extra="forbid", strict=True, frozen=True, allow_inf_nan=False
-    )
+    model_config = SettingsConfigDict(env_prefix="POLICY_", allow_inf_nan=False)
 
     # Where the model is; exactly one of the two. ``socket``: a model on this
     # machine, which reads the arrays from shared memory. ``url``: a model
@@ -73,16 +68,3 @@ class Config(BaseModel):
         if self.inference_mode == "stop-and-go" and self.action_skip_ms != 0:
             raise ValueError("stop-and-go requires action_skip_ms = 0")
         return self
-
-
-def load(environ=None):
-    """Read and validate ``POLICY_NODE``; raise ``SystemExit`` with a readable message."""
-    environ = os.environ if environ is None else environ
-    raw = environ.get(ENV_VAR) or "{}"
-    try:
-        values = json.loads(raw)
-        if not isinstance(values, dict):
-            raise ValueError("expected a JSON object")
-        return Config(**values)
-    except (ValueError, ValidationError) as error:
-        raise SystemExit(f"Invalid {ENV_VAR} settings: {error}") from error

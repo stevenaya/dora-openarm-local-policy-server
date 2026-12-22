@@ -27,6 +27,7 @@ dependencies = [
   "numpy",
   "pyarrow",
   "pydantic >= 2",
+  "pydantic-settings[yaml] >= 2.14",
 ]
 
 [dependency-groups]

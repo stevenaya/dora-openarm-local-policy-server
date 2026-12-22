@@ -14,7 +14,8 @@ Code map:
 
 | File | Holds |
 | --- | --- |
-| `config.py` | settings, read once from the `POLICY_NODE` JSON variable |
+| `config.py` | settings and their checks, read once at startup |
+| `settings.py` | where the settings come from: arguments, environment, the experiment file; the same file in every node that reads its settings this way |
 | `protocol.py` | handshake, model card, request and reply layout (protocol 5) |
 | `wire.py` | msgpack encoding of messages and arrays |
 | `transport.py` | how a request reaches the model: a local socket, or HTTP |

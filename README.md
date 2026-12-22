@@ -26,8 +26,7 @@ reached over a Unix socket or HTTP; it only predicts.
     - record
     - observer_config
     - status
-  env:
-    POLICY_NODE: '{"socket": "/dev/shm/policy.socket", "infer_hz": 10}'
+  args: --socket /dev/shm/policy.socket --infer-hz 10
 ```
 
 ## What it does
@@ -61,11 +60,20 @@ message layout (protocol 5), takeover timing, the record and the edge cases.
 
 ## Settings
 
-All settings are one JSON object in the environment variable `POLICY_NODE`; the
-launcher passes the experiment file's `policy_node` section unchanged. It is
-validated once at startup: an unknown key, a wrong type or an out-of-range value
-stops the node with an error naming the key. There are no per-key environment
-variables and no command-line options.
+Each setting is taken from the node's arguments (`--infer-hz 10`), else its
+environment variables (`POLICY_INFER_HZ=10`), else the experiment file that
+`OPENARM_CONFIG` names (under `nodes:` and the node's id in the dataflow), else
+the default. `dora-openarm-local-policy-server --help` lists the arguments. The
+settings are validated once at startup: an unknown key, a wrong type or an
+out-of-range value stops the node with an error naming the key.
+
+```yaml
+# The experiment file that OPENARM_CONFIG names
+nodes:
+  policy-server:
+    socket: /dev/shm/policy.socket
+    infer_hz: 10
+```
 
 | Key | Default | Meaning |
 | --- | --- | --- |

@@ -30,6 +30,7 @@ from dora_openarm_local_policy_server.shm_ring import (
 from dora_openarm_local_policy_server import config as node_config
 from dora_openarm_local_policy_server.protocol import check_reply
 from dora_openarm_local_policy_server.session import Session
+from dora_openarm_local_policy_server.settings import SettingsUnusable, load
 from dora_openarm_local_policy_server.transport import open_transport
 
 
@@ -651,12 +652,15 @@ def _run_requests(node, transport, cond, shared, stopped, session):
             )
 
 
-def main():
-    """Communicate with a local policy server."""
+def main(args=None):
+    """Communicate with a policy model; ``args``: the command line, sys.argv by default."""
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    config = node_config.load()
+    try:
+        config = load(node_config.Config, args)
+    except SettingsUnusable as error:
+        raise SystemExit(str(error)) from None
 
     with tempfile.TemporaryDirectory(
         prefix="dora-openarm-local-policy-server", dir="/dev/shm"
