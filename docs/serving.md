@@ -283,6 +283,9 @@ records the run. The node itself writes no file.
   in source pixels) and resizes it to `size` (width, height) with OpenCV's
   `INTER_AREA` (`"area"`) or `INTER_LINEAR` (`"linear"`). The model receives
   images that are already its input. A camera not named arrives as captured.
+  When the observer reads only a region of a camera's frames (its setting
+  `regions`, for one half of a stereo frame), that region is the frame here:
+  `source` is its size, as for the images the model was trained on.
 - `observation.state.fields`: the state fields the model reads, by the arm's own
   names (`qpos`, `qvel`, …). `parts` says what a state vector is made of; the
   node checks it, and `action.parts`, against what the observation reports.
