@@ -67,6 +67,10 @@ the default. `dora-openarm-local-policy-server --help` lists the arguments. The
 settings are validated once at startup: an unknown key, a wrong type or an
 out-of-range value stops the node with an error naming the key.
 
+With an experiment file, give all of the node's settings there, and none as
+arguments or environment variables in the dataflow: those come first and would
+override the file without a word.
+
 ```yaml
 # The experiment file that OPENARM_CONFIG names
 nodes:
