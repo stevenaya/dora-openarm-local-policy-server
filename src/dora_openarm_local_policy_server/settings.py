@@ -73,23 +73,20 @@ class NodeSettings(BaseSettings):
         sources = [init_settings, env_settings]
         path = os.environ.get(EXPERIMENT_VAR)
         if path:
-            sources.extend(_experiment_section(settings_cls, path))
+            sources.append(_experiment_section(settings_cls, path))
         return tuple(sources)
 
 
 def _experiment_section(settings_cls, path):
-    """Return the node's section as a source; none when the file gives the node nothing."""
     if not os.path.isfile(path):
         raise SettingsUnusable(f"{EXPERIMENT_VAR}={path}: no such file")
     section = f"nodes.{_node_id(path)}"
     try:
-        return [
-            YamlConfigSettingsSource(
-                settings_cls, yaml_file=path, yaml_config_section=section
-            )
-        ]
+        return YamlConfigSettingsSource(
+            settings_cls, yaml_file=path, yaml_config_section=section
+        )
     except KeyError:
-        return []
+        raise SettingsUnusable(f"{EXPERIMENT_VAR}={path} has no {section}") from None
 
 
 def _node_id(path):
