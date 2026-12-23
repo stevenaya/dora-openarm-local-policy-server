@@ -34,7 +34,7 @@ from dora_openarm_local_policy_server.shm_ring import (
 )
 from dora_openarm_local_policy_server.session import Session, launch_options
 from dora_openarm_local_policy_server.execution import (
-    accept_execution_plan, fresh_observation, reset_execution, wait_for_execution,
+    accept_execution_plan, awaiting_plan_snapshot, fresh_observation, reset_execution, wait_for_execution,
 )
 
 
@@ -429,7 +429,8 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
                 if last_submit is not None and shared["generation"] == last_submit_generation:
                     delay = last_submit + submit_interval - time.monotonic()
                 if (shared["latest"] is not None and shared.get("waiting_chunk") is None and delay <= 0
-                        and not session.requires_plan(shared["generation"], shared.get("execution_plan"))):
+                        and not session.requires_plan(shared["generation"], shared.get("execution_plan"))
+                        and not awaiting_plan_snapshot(shared, session, node)):
                     break
                 cond.wait(timeout=delay if delay > 0 else None)
             if shared["error"] is not None:
@@ -441,6 +442,7 @@ def _run_requests(node, io, cond, shared, stopped, session, *, infer_hz=10.0):
             shared["in_flight_resource"] = prepared.resource
             shared["retained_resources"][prepared.request["shm"]["sequence"]] = prepared.resource
             plan = shared.get("execution_plan")
+            shared["plan_request"] = None
         wait_done_ns = time.perf_counter_ns()
 
         control = session.prepare(prepared.generation, prepared.request["metadata"],

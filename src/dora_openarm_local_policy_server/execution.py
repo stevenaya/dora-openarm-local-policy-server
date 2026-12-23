@@ -4,11 +4,27 @@ Call these helpers while holding the transport's input condition lock.
 """
 
 import pyarrow as pa
+import uuid
 
 
 def reset_execution(state):
     """Forget the previous attempt's plan, pending chunk and observation boundary."""
-    state.update(execution_plan=None, waiting_chunk=None, observation_after_ns=None)
+    state.update(execution_plan=None, waiting_chunk=None, observation_after_ns=None, plan_request=None)
+
+
+def awaiting_plan_snapshot(state, session, node):
+    """Request one fresh cursor before fixed-progress inference, over the existing action wire."""
+    if session.generation != state["generation"] or session.first or not session.cursor_clock:
+        return False
+    request = state.get("plan_request")
+    if request is None:
+        request = state["plan_request"] = uuid.uuid4().hex
+        node.send_output(
+            "actions", pa.array([], type=pa.list_(pa.float32())),
+            {"execution_plan_request": request, "episode_attempt_id": state["attempt_id"]},
+        )
+    plan = state.get("execution_plan")
+    return plan is None or plan.get("execution_plan_request") != request
 
 
 def fresh_observation(state, metadata):
@@ -30,6 +46,10 @@ def accept_execution_plan(state, event):
         return
     value = event["value"]
     plan = value[0].as_py() if len(value) else None
+    if plan and "execution_plan_request" in plan:
+        if plan["execution_plan_request"] == state.get("plan_request"):
+            state["execution_plan"] = plan
+        return  # A cursor snapshot is not an adoption acknowledgement.
     state["execution_plan"] = plan
     waiting = state.get("waiting_chunk")
     if not plan or waiting is None or plan.get("sample_chunk_id") != waiting:

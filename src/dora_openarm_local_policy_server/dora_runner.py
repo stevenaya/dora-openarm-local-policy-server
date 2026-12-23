@@ -10,7 +10,7 @@ import pyarrow as pa
 
 from openarm_policy_runtime import ModelSession
 from .session import Session, launch_options
-from .execution import accept_execution_plan, fresh_observation, reset_execution, wait_for_execution
+from .execution import accept_execution_plan, awaiting_plan_snapshot, fresh_observation, reset_execution, wait_for_execution
 
 
 class LatestInput:
@@ -196,6 +196,7 @@ def serve_dora(
                         and state.waiting_chunk is None
                         and delay <= 0
                         and not session.requires_plan(state.generation, state.execution_plan)
+                        and not awaiting_plan_snapshot(vars(state), session, node)
                     ):
                         break
                     state.condition.wait(timeout=delay if delay > 0 else None)
@@ -206,6 +207,7 @@ def serve_dora(
                 generation, event, received_ns = state.latest
                 state.latest = None
                 execution_plan = state.execution_plan
+                state.plan_request = None
                 last_submit = time.monotonic()
                 last_submit_generation = generation
             started = time.perf_counter()

@@ -44,6 +44,7 @@ class Session:
         self.reset_pending = self.first = True
         self.trial_id = self.last_end = None
         self.rtc = False
+        self.cursor_clock = False
         self.chunk_index = 0
         self._validate_window(self.window_start, self.window_size)
         self.chunk_log = (
@@ -72,6 +73,7 @@ class Session:
             self.reset_pending = self.first = True
             self.last_end = self.trial_id = None
             self.rtc = False
+            self.cursor_clock = False
         raw_start = metadata.get("action_window_start")
         start = self.window_start if raw_start is None else int(raw_start)
         size = metadata.get("action_window_size", self.window_size)
@@ -183,6 +185,7 @@ class Session:
         if response["positions"]:
             self.first = self.reset_pending = False
             self.rtc = "based_on_chunk_id" in response["metadata"]
+            self.cursor_clock = response["metadata"].get("execution_clock") == "cursor"
 
     def close(self):
         if self.chunk_log is not None:

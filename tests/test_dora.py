@@ -103,6 +103,65 @@ def test_latest_generation_and_stop_boundaries():
     assert state.generation == 5 and state.attempt_id == "four"
 
 
+def test_cursor_snapshot_is_requested_before_direct_inference(monkeypatch):
+    state, finished, seen = LatestInput(), threading.Event(), []
+    monkeypatch.setattr("dora_openarm_local_policy_server.dora_runner.LatestInput", lambda: state)
+    plan = {}
+
+    def publish(value):
+        state.accept({"type": "INPUT", "id": "execution_plan", "value": pa.array([value]),
+                      "metadata": {"episode_attempt_id": "one"}})
+
+    class Model(Backend):
+        def predict(self, observation):
+            seen.append(observation.execution_plan)
+            if len(seen) == 2:
+                assert observation.execution_plan["cursor"] == 2
+            return Prediction(np.zeros((8, 16), dtype=np.float32), execution={
+                "execution_clock": "cursor", "based_on_chunk_id": plan.get("chunk_id", ""),
+            })
+
+    class Node:
+        def next(self, timeout):
+            return {"type": "STOP"} if finished.wait(timeout) else {"type": "ERROR", "error": "Timeout"}
+
+        def send_output(self, name, value, metadata):
+            if name == "status" and value[0].as_py() == "ready":
+                state.accept(command("start"))
+                state.accept(observation_event())
+            elif name == "actions" and "execution_plan_request" in metadata:
+                assert not len(value) and len(seen) == 1
+                publish({**plan, "cursor": 2, "sampled_timestamp_ns": 200,
+                         "execution_plan_request": metadata["execution_plan_request"]})
+            elif name == "actions":
+                plan.update(chunk_id=metadata["chunk_id"], sample_chunk_id=metadata["chunk_id"],
+                            positions=value.to_pylist(), start_timestamp_ns=100, interval_ns=4)
+                publish(plan)
+                if len(seen) == 1:
+                    state.accept(observation_event(1))
+                else:
+                    state.done = True
+                    finished.set()
+
+    serve_dora(Model, node=Node(), infer_hz=1000, timing_log_every=0)
+    assert len(seen) == 2 and seen[0] is None and state.plan_request is None
+
+
+def test_old_snapshot_cannot_overwrite_current_plan_or_release_handoff():
+    state = LatestInput()
+    state.ready = True
+    state.accept(command("start"))
+    state.execution_plan = {"chunk_id": "current"}
+    state.plan_request, state.waiting_chunk = "new-request", "pending"
+    state.accept({"type": "INPUT", "id": "execution_plan",
+                  "value": pa.array([{"chunk_id": "old", "sample_chunk_id": "pending",
+                                      "execution_plan_request": "old-request", "cursor": 4}]),
+                  "metadata": {"episode_attempt_id": "one"}})
+    assert state.execution_plan == {"chunk_id": "current"} and state.waiting_chunk == "pending"
+    state.accept(command("stop"))
+    assert state.plan_request is None
+
+
 @pytest.mark.parametrize("change", ["latest", "restart", "stop", "task"])
 def test_submission_wait_keeps_latest_live(change, monkeypatch):
     state = LatestInput()
