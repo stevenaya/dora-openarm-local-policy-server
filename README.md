@@ -37,10 +37,11 @@ reached over a Unix socket or HTTP; it only predicts.
   For a model on this machine (`socket`) observations stay in a shared-memory
   ring and the message describes them; for a model elsewhere (`url`) their bytes
   follow the message over HTTP. Messages are msgpack.
-- **Start and Stop.** Nothing is asked of the model outside an episode. `start`
-  on `command` begins one and tells the observer, on `observer_config`, what the
-  model reads; `stop`, `intervene` and `quit` end it. A reply that comes after
-  the episode ended is discarded.
+- **Start and Stop.** Nothing is asked of the model outside an episode.
+  `start` on `command` begins one and tells the observer, on
+  `observer_config`, what the model reads, and so does `resume`; `stop`,
+  `intervene` and `quit` end it. A reply that comes after the episode ended is
+  discarded.
 - **Asking.** One request is with the model at a time, about the newest
   observation, at most `infer_hz` times a second. Older observations that were
   never asked about are dropped.

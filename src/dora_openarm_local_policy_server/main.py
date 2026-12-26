@@ -39,7 +39,7 @@ LOGGER = logging.getLogger(__name__)
 # A receipt the next request waits for is warned about when it takes this long.
 RECEIPT_WARNING_SEC = 2.0
 
-START_COMMANDS = {"start"}
+START_COMMANDS = {"start", "resume"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
 
 
@@ -398,7 +398,7 @@ def _main_dora(transport, *, config, shm_writer):
                             attempt = event["metadata"].get("episode_attempt_id")
                             if not isinstance(attempt, str) or not attempt:
                                 raise RuntimeError(
-                                    "A start command needs episode_attempt_id in its metadata"
+                                    f"A {command} command needs episode_attempt_id in its metadata"
                                 )
                             params = _start_params(event["metadata"])
                             shared.active = True

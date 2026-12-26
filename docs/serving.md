@@ -51,11 +51,11 @@ The value is an Arrow array whose first element is a string.
 
 | Value | Effect |
 | --- | --- |
-| `start` | Begin an episode. Ignored until the model is ready. |
+| `start`, `resume` | Begin an episode. Ignored until the model is ready. |
 | `stop`, `intervene`, `quit` | End the episode: nothing more is asked or sent. |
 | anything else | Ignored; nothing changes. |
 
-Metadata of `start`:
+Metadata of `start` and `resume`:
 
 | Key | Type | Meaning |
 | --- | --- | --- |

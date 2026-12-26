@@ -389,6 +389,52 @@ def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
     ] == [("a", "a"), ("b", "a")]
 
 
+class ResumedNode(AttemptsNode):
+    """Start "a"; after its chunk an intervention, then Resume as "c"."""
+
+    def send_output(self, name, values, metadata):
+        """Record the output and queue what the scenario does next."""
+        self.outputs.append((name, values, metadata))
+        records = [output for output in self.outputs if output[0] == "record"]
+        if name == "status" and values[0].as_py() == "ready":
+            self.put("command", "start", "a")
+            self.put("observation", T0 + 10, "a")
+        elif name == "record" and len(records) == 1:
+            self.put("command", "intervene", None)
+            self.put("observation", T0 + 20, "a")  # the arms are moved by hand
+            self.put("command", "resume", "c")
+            self.put("observation", T0 + 30, "c")
+        elif name == "record" or (name == "status" and values[0].as_py() == "error"):
+            self.events.put({"type": "STOP"})
+
+
+def test_a_resume_begins_an_episode_as_a_start_does(monkeypatch, tmp_path):
+    """After an intervention the model is asked again, about a new episode."""
+    model = FakeModel(horizon=3)
+    node, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=ResumedNode(),
+        infer_hz=1000,
+    )
+    assert error is None
+    # Nothing is asked during the intervention; the Resume's first request
+    # waits for no receipt of the episode before.
+    assert [
+        (request["obs"]["t_ns"], request["meta"]["attempt"], request["reset"])
+        for request in model.requests
+    ] == [(T0 + 10, "a", True), (T0 + 30, "c", True)]
+    assert [
+        [
+            (metadata["episode_attempt_id"], metadata.get("start_attempt_id"))
+            for name, _, metadata in node.outputs
+            if name == kind
+        ]
+        for kind in ("observer_config", "actions")
+    ] == [[("a", None), ("c", None)], [("a", "a"), ("c", "c")]]
+
+
 class NoReceiptNode(Node):
     """After the first chunk, go on observing; the executor never answers it."""
 
