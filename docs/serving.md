@@ -55,7 +55,7 @@ The value is an Arrow array whose first element is a string.
 | `stop`, `intervene`, `quit` | End the episode: nothing more is asked or sent. |
 | anything else | Ignored; nothing changes. |
 
-Metadata of `start` and `resume`:
+A Start, in this document, is a `start` or a `resume`. Its metadata:
 
 | Key | Type | Meaning |
 | --- | --- | --- |
@@ -63,9 +63,10 @@ Metadata of `start` and `resume`:
 | `policy_params` | string, optional | The model parameters of the episode: a JSON object as text. Anything else stops the node with an error. |
 
 Both groups forget what belonged to the episode before: the observation waiting
-to be asked about, the receipts not yet read, and the wait for a receipt. A `start` while an episode runs is therefore a restart. On
-`start` the node also publishes `observer_config` (1.5). A request that is with
-the model at that moment is not cancelled; its reply is discarded when it comes
+to be asked about, the receipts not yet read, and the wait for a receipt. A
+Start while an episode runs is therefore a restart. On a Start the node also
+publishes `observer_config` (1.5). A request that is with the model at that
+moment is not cancelled; its reply is discarded when it comes
 ([section 2](#2-the-loop)).
 
 ### 1.2 `observation` input
@@ -336,7 +337,7 @@ the model answers. `origin_lag` is described under [Takeover](#6-takeover).
   action field. Only times the plan covers are sent, so it can be shorter than
   the horizon. `frozen` counts rows of the model's chunk: that many will already
   have been executed when it takes over. It can exceed the rows of the prior.
-- `params` are the model parameters the start command set for the episode: the
+- `params` are the model parameters the Start set for the episode: the
   JSON object in its `policy_params` metadata, sent unchanged with every request
   until the next Start. They are not in the request record: whoever sends
   Start records them once for the episode. Without it the request has no `params` and the model
@@ -391,9 +392,10 @@ A reader keeps the latest unsent observation while one inference is in flight.
 The node waits for `infer_hz` before selecting that observation, not afterwards,
 so slow models do not cause catch-up bursts.
 
-An episode is one `episode_attempt_id`. A start command has to carry it, and so
-has every observation. A start command may also carry `policy_params`, the
-model parameters of the episode as JSON text. Start names the attempt the episode begins with:
+An episode is one `episode_attempt_id`. A Start has to carry it, and so has
+every observation. A Start may also carry `policy_params`, the model
+parameters of the episode as JSON text. It names the attempt the episode
+begins with:
 observations of another one that are still on their way are dropped. A new
 attempt id on a later observation, a task change without a Start, begins a new
 episode. An observation id that goes back within an episode is only warned
