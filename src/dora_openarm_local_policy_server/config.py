@@ -5,7 +5,7 @@ Unknown keys and wrong types fail at startup.
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, FilePath, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from .settings import NodeSettings
@@ -21,6 +21,11 @@ class Config(NodeSettings):
     # reached by HTTP(S), which is sent them with every request.
     socket: str | None = None
     url: str | None = None
+    # An https ``url`` only: a PEM file with the certificates to trust in place of
+    # the system's, such as the service's own self-signed one.
+    ca_file: FilePath | None = None
+    # ``url`` only: a file holding the access token the model asks for.
+    token_file: FilePath | None = None
     start_timeout_sec: float = Field(600.0, gt=0)
     # ``url`` only: a request not answered within this is given up; the arm
     # goes on with what it has.
@@ -61,6 +66,10 @@ class Config(NodeSettings):
             raise ValueError("url must start with http:// or https://")
         if self.url is None and "request_timeout_sec" in self.model_fields_set:
             raise ValueError("request_timeout_sec only applies to url; remove it")
+        if self.url is None and self.token_file:
+            raise ValueError("token_file only applies to url; remove it")
+        if self.ca_file and not (self.url or "").startswith("https://"):
+            raise ValueError("ca_file only applies to an https url; remove it")
         return self
 
     @model_validator(mode="after")

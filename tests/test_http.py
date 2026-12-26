@@ -2,17 +2,21 @@
 
 import http.server
 import logging
+import socket
+import ssl
+import subprocess
 import threading
 import time
 
 import numpy as np
+import pytest
 
 from conftest import make_metadata, make_observation
 from dora_openarm_local_policy_server import main as bridge
 from dora_openarm_local_policy_server.config import Config
 from dora_openarm_local_policy_server.fake_model import FakeModel
 from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
-from dora_openarm_local_policy_server.transport import TOKEN_ENV_VAR, open_transport
+from dora_openarm_local_policy_server.transport import open_transport
 from dora_openarm_local_policy_server.wire import pack, unpack
 from test_node_loop import T0, Node, statuses
 
@@ -22,19 +26,27 @@ class Service(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, model, *, token=None, lost=0, lost_for=0.5):
-        """``lost``: so many first requests are sat on for ``lost_for`` s, never reaching the model."""
+    def __init__(self, model, *, token=None, lost=0, lost_for=0.5, cert=None, key=None):
+        """``lost``: so many first requests are sat on for ``lost_for`` s, never reaching the model.
+
+        With ``cert`` and ``key`` the service speaks https.
+        """
         self.model, self.token = model, token
         self.lost, self.lost_for = lost, lost_for
         self.tokens = []  # the Authorization header of every request
         self.payloads = []  # the bytes after the message of every request the model got
         super().__init__(("127.0.0.1", 0), Handler)
+        self.scheme = "http" if cert is None else "https"
+        if cert is not None:
+            context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            context.load_cert_chain(cert, key)
+            self.socket = context.wrap_socket(self.socket, server_side=True)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
     def url(self):
         """Where the node finds the service."""
-        return f"http://127.0.0.1:{self.server_address[1]}/policy"
+        return f"{self.scheme}://127.0.0.1:{self.server_address[1]}/policy"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -78,14 +90,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(monkeypatch, tmp_path, service, node=None, environ=None, **settings):
+def run(monkeypatch, tmp_path, service, node=None, **settings):
     """Run the node's loop against ``service``."""
     node = node or Node()
     monkeypatch.setattr(bridge.dora, "Node", lambda: node)
     writer = SharedMemoryRingWriter(str(tmp_path))
     settings = {"transport_log_every": 0, "start_timeout_sec": 5, **settings}
     config = Config(url=service.url, **settings)
-    transport = open_transport(config, writer, environ or {})
+    transport = open_transport(config, writer)
     error = None
     try:
         bridge._main_dora(transport, config=config, shm_writer=writer)
@@ -185,10 +197,12 @@ def test_a_request_without_a_reply_is_recorded_and_the_next_one_is_asked(
     assert "answers again after 1 lost requests" in caplog.text
 
 
-def test_the_token_comes_from_the_environment(monkeypatch, tmp_path):
-    """Every request presents it; the settings never hold it."""
+def test_the_token_comes_from_its_file(monkeypatch, tmp_path):
+    """Every request presents it; the settings only name the file."""
+    token_file = tmp_path / "token"
+    token_file.write_text("s3cret\n")
     service = Service(FakeModel(horizon=3), token="s3cret")
-    node, error = run(monkeypatch, tmp_path, service, environ={TOKEN_ENV_VAR: "s3cret"})
+    node, error = run(monkeypatch, tmp_path, service, token_file=token_file)
     assert error is None
     assert service.tokens == ["Bearer s3cret"] * 2  # the handshake and the request
     assert [name for name, _, _ in node.outputs].count("actions") == 1
@@ -206,3 +220,66 @@ def test_a_refused_handshake_ends_the_startup_at_once(monkeypatch, tmp_path):
     assert time.monotonic() - started < 5
     assert "answered 401" in str(error) and "access token" in str(error)
     assert statuses(node)[-1][0] == "error"
+
+
+def test_an_https_service_is_asked_only_when_its_certificate_is_trusted(
+    monkeypatch, tmp_path
+):
+    """A self-signed one has to be named; waiting for it to become trusted is no use."""
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-nodes", "-days", "1", "-subj", "/CN=test"]
+        + ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
+        + ["-addext", "subjectAltName=IP:127.0.0.1"]
+        + ["-out", str(cert), "-keyout", str(key)],
+        check=True,
+        capture_output=True,
+    )
+    started = time.monotonic()
+    service = Service(FakeModel(horizon=3), cert=cert, key=key)
+    node, error = run(monkeypatch, tmp_path, service, start_timeout_sec=30)
+    assert time.monotonic() - started < 5
+    assert "is not trusted: self-signed certificate" in str(error)
+    assert statuses(node)[-1][0] == "error" and service.tokens == []
+
+    service = Service(FakeModel(horizon=3), cert=cert, key=key)
+    node, error = run(monkeypatch, tmp_path, service, ca_file=cert)
+    assert error is None
+    assert [name for name, _, _ in node.outputs].count("actions") == 1
+
+
+def test_a_startup_that_timed_out_says_what_it_ran_into(monkeypatch, tmp_path):
+    """An address where nothing listens is told apart from a model still loading."""
+    service = Service(FakeModel())
+    service.shutdown()
+    service.server_close()
+    transport = open_transport(Config(url=service.url), None)
+    with pytest.raises(TimeoutError, match="ConnectionRefusedError"):
+        transport.handshake(0.2, threading.Event())
+
+
+def test_an_empty_token_file_stops_startup(tmp_path):
+    """It is a mistake, not a model that asks for no token."""
+    token_file = tmp_path / "token"
+    token_file.write_text("\n")
+    with pytest.raises(ValueError, match="is empty"):
+        open_transport(Config(url="http://127.0.0.1:1", token_file=token_file), None)
+
+
+@pytest.mark.parametrize("host", ["8.8.8.8", "[2001:4860:4860::8888]", "model.example"])
+def test_http_is_not_used_beyond_the_local_network(monkeypatch, host):
+    """Neither the token nor an image may cross it in the clear; a name counts as its address."""
+    resolve = socket.getaddrinfo
+
+    def getaddrinfo(name, *args, **kwargs):
+        return resolve("8.8.8.8" if name == "model.example" else name, *args, **kwargs)
+
+    connected = []
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(
+        socket, "create_connection", lambda *a, **k: connected.append(a)
+    )
+    transport = open_transport(Config(url=f"http://{host}:8000"), None)
+    with pytest.raises(ValueError, match="outside the local network"):
+        transport.handshake(5, threading.Event())
+    assert connected == []

@@ -4,7 +4,7 @@ A [Dora](https://dora-rs.ai/) node between the observer, a policy model and the
 actions executor on OpenArm: it asks the model about the newest observation,
 decides when and how the answer takes over from the trajectory being executed,
 and hands the rows to play to the executor. The model is a separate process,
-reached over a Unix socket or HTTP; it only predicts.
+reached over a Unix socket or HTTP(S); it only predicts.
 
 ## Usage
 
@@ -84,6 +84,8 @@ nodes:
 | --- | --- | --- |
 | `socket` | one of the two | Unix socket of a model process on this machine |
 | `url` | one of the two | `http://` or `https://` address of a model on another machine |
+| `token_file` | null | `url` only: file with the access token the model asks for |
+| `ca_file` | null | `https` only: PEM file with the certificates to trust in place of the system's, such as the model's self-signed one |
 | `start_timeout_sec` | 600 | how long to wait for the model to become ready |
 | `request_timeout_sec` | 10 | `url` only: a request not answered within this is given up |
 | `inference_mode` | `async` | `async` or `stop-and-go` |
@@ -99,10 +101,13 @@ nodes:
 | `request_log_every` | 1 | console line for every Nth request; 0 = silent |
 | `transport_log_every` | 20 | transport timing line for every Nth observation; 0 = silent |
 
-Exactly one of `socket` and `url` has to be set. `request_timeout_sec` may only
-be set with `url`, and `stop-and-go` needs `action_skip_ms: 0`. Over HTTP the
-node sends the token in the environment variable `OPENARM_POLICY_TOKEN`, when
-set; it is not a setting, so it is in no experiment file.
+Exactly one of `socket` and `url` has to be set. `request_timeout_sec` and
+`token_file` may only be set with `url`, `ca_file` only with an `https` one, and
+`stop-and-go` needs `action_skip_ms: 0`.
+
+`http` is not encrypted, so an `http` url has to lead to this machine (an SSH
+tunnel's local port, for one) or to the local network; anything beyond stops the
+node at startup and needs `https`.
 
 ## Running without a real model
 

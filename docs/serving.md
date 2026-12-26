@@ -18,7 +18,7 @@ Code map:
 | `settings.py` | where the settings come from: arguments, environment, the experiment file |
 | `protocol.py` | handshake, model card, request and reply layout (protocol 5) |
 | `wire.py` | msgpack encoding of messages and arrays |
-| `transport.py` | how a request reaches the model: a local socket, or HTTP |
+| `transport.py` | how a request reaches the model: a local socket, or HTTP(S) |
 | `shm_ring.py` | observation arrays in a shared-memory ring |
 | `session.py` | what is kept from request to request, and the path of every observation and reply through the decisions |
 | `takeover.py` | how a chunk takes over the running plan: expected takeover, frozen rows, the prior, the rows handed over, the deadline |
@@ -239,11 +239,12 @@ bytes the observation's arrays lie in, sent as they are in the ring and never
 packed; the header `Message-Length` gives the length of the message, so the
 receiver reads the rest straight into memory of its own
 (`application/octet-stream`). The reply body is the reply message
-(`application/msgpack`). The node sends the token in the environment variable
-`OPENARM_POLICY_TOKEN`, when set, as `Authorization: Bearer …`; it is not a
-setting, so it is in no experiment file. `https` certificates are checked
-against the system's. Images are sent as they are, uncompressed. One service
-answers one robot.
+(`application/msgpack`). The node sends the token in `token_file`, when set,
+as `Authorization: Bearer …`. An `https` certificate is checked against the
+system's, or against those in `ca_file` when it is set, and has to name the host
+in `url`. `http` is not encrypted: the node resolves the host before it connects
+and sends nothing to an address outside this machine and the local network.
+Images are sent as they are, uncompressed. One service answers one robot.
 
 Over the socket the node sends `{"ping": true}`, over HTTP a `GET`, and waits for
 
@@ -256,9 +257,10 @@ A model of protocol 4 or earlier speaks lines of JSON and cannot be read at
 all. Any other protocol number, a missing card, or `ready` other than true stops the
 node with an error status. Over HTTP the node keeps asking while the service is
 unreachable or answers 503, until `start_timeout_sec`; any other refusal (a
-wrong token, for one) stops it at once. Once ready, the node publishes the `ready` status
-with the card as JSON text in the metadata key `model_card`, for whoever
-records the run. The node itself writes no file.
+wrong token, for one), a certificate it does not trust or an `http` address
+outside the local network stops it at once. Once ready, the node publishes the
+`ready` status with the card as JSON text in the metadata key `model_card`, for
+whoever records the run. The node itself writes no file.
 
 ### Model card
 

@@ -67,6 +67,11 @@ def test_arguments_then_variables_then_the_experiment_file(monkeypatch, tmp_path
         ({"url": "model:8000"}, "must start with http"),
         # Only a request sent over the network is given up on.
         ({"socket": "s", "request_timeout_sec": 5.0}, "only applies to url"),
+        ({"socket": "s", "token_file": __file__}, "only applies to url"),
+        ({"url": "http://model:8000", "token_file": "/no/such"}, "token_file"),
+        # Only https has a certificate to check.
+        ({"url": "http://model:8000", "ca_file": __file__}, "only applies to an https"),
+        ({"url": "https://model:8000", "ca_file": "/no/such.pem"}, "ca_file"),
         ({"socket": "s", "infer-hz": 10}, "infer-hz: unknown setting"),
         ({"socket": "s", "infer_hz": "fast"}, "infer_hz"),
         # Stop-and-go plays every chunk from its first row.

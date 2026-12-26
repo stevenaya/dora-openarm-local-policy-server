@@ -22,7 +22,7 @@ slot's bytes after the message, in one POST.
 import contextlib
 from dataclasses import dataclass
 import http.client
-import os
+import ipaddress
 import socket
 import ssl
 import time
@@ -33,9 +33,6 @@ from dora_openarm_local_policy_server.wire import Channel, arrays, pack, unpack
 
 # The HTTP header giving the length of the message a request body starts with.
 MESSAGE_LENGTH = "Message-Length"
-
-# The environment variable holding the access token of a model reached by HTTP.
-TOKEN_ENV_VAR = "OPENARM_POLICY_TOKEN"
 
 
 @dataclass
@@ -119,17 +116,25 @@ class HttpTransport:
     the bytes of the ring slot its arrays are described in, sent from the ring
     as they lie; the reply is the message a local model sends. A request that
     gets no reply is reported, not raised: the network may be back for the
-    next one.
+    next one. http is not encrypted, so nothing is sent by it beyond this
+    machine and the local network.
     """
 
     reads_ring = False
 
-    def __init__(self, url, ring, *, timeout, token=None):
-        """Read the address; nothing is connected until the first request."""
+    def __init__(self, url, ring, *, timeout, token=None, ca_file=None):
+        """Read the address; nothing is connected until the first request.
+
+        ``ca_file``: the certificates an https service is checked against, in
+        place of the system's.
+        """
         parts = urllib.parse.urlsplit(url)
         self.url = url
-        self.secure = parts.scheme == "https"
-        self.host, self.port = parts.hostname, parts.port
+        self.tls = None
+        if parts.scheme == "https":
+            self.tls = ssl.create_default_context(cafile=ca_file)
+        self.host = parts.hostname
+        self.port = parts.port or (80 if self.tls is None else 443)
         self.target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         self.ring, self.timeout = ring, timeout
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -137,14 +142,12 @@ class HttpTransport:
 
     def _connect(self, timeout):
         if self.connection is None:
-            if self.secure:
+            if self.tls is not None:
                 self.connection = http.client.HTTPSConnection(
-                    self.host,
-                    self.port,
-                    timeout=timeout,
-                    context=ssl.create_default_context(),
+                    self.host, self.port, timeout=timeout, context=self.tls
                 )
             else:
+                self._check_local()
                 self.connection = http.client.HTTPConnection(
                     self.host, self.port, timeout=timeout
                 )
@@ -152,6 +155,14 @@ class HttpTransport:
             self.connection.sock.settimeout(timeout)
         self.connection.timeout = timeout
         return self.connection
+
+    def _check_local(self):
+        for *_, address in socket.getaddrinfo(self.host, self.port):
+            if not ipaddress.ip_address(address[0]).is_private:
+                raise ValueError(
+                    f"{self.url} leads to {address[0]}, outside the local network, "
+                    "and http is not encrypted: use https, or an SSH tunnel"
+                )
 
     def _drop(self):
         connection, self.connection = self.connection, None
@@ -162,22 +173,30 @@ class HttpTransport:
     def handshake(self, timeout, stopped):
         """Ask until the service answers; a refusal other than "not yet" ends the wait."""
         deadline = time.monotonic() + timeout
+        last = "no answer"  # what the latest attempt ran into
         while not stopped.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"Policy startup timed out after {timeout}s: {self.url}"
+                    f"Policy startup timed out after {timeout}s: {self.url} ({last})"
                 )
             try:
                 connection = self._connect(min(self.timeout, remaining))
                 connection.request("GET", self.target, headers=self.headers)
                 response = connection.getresponse()
                 body = response.read()
-            except (OSError, http.client.HTTPException):
+            except ssl.SSLCertVerificationError as exc:  # waiting does not mend it
+                self._drop()
+                raise RuntimeError(
+                    f"The certificate of {self.url} is not trusted: {exc.verify_message}"
+                ) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                last = f"{type(exc).__name__}: {exc}"
                 self._drop()
                 stopped.wait(min(0.5, remaining))
                 continue
             if response.status == 503:  # still loading
+                last = "HTTP 503"
                 stopped.wait(min(0.5, remaining))
                 continue
             if response.status != 200:
@@ -241,14 +260,19 @@ class HttpTransport:
         self._drop()
 
 
-def open_transport(config, ring, environ=None):
+def open_transport(config, ring):
     """Return the transport the settings name: ``socket`` or ``url``."""
     if config.url is None:
         return SocketTransport(config.socket)
-    environ = os.environ if environ is None else environ
+    token = None
+    if config.token_file is not None:
+        token = config.token_file.read_text().strip()
+        if not token:
+            raise ValueError(f"token_file {config.token_file} is empty")
     return HttpTransport(
         config.url,
         ring,
         timeout=config.request_timeout_sec,
-        token=environ.get(TOKEN_ENV_VAR) or None,
+        token=token,
+        ca_file=config.ca_file,
     )
