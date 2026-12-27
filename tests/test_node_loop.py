@@ -159,7 +159,7 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
             "cameras": [],
             "image_history_dt_ns": [0],
             "state_history_dt_ns": [-50_000_000, 0],
-            "resize": [],
+            "prepare": [],
         }
     ]
 
@@ -226,8 +226,8 @@ def test_handshake_request_and_actions(monkeypatch, tmp_path):
     assert json.loads(ready["model_card"])["action"]["horizon"] == 5
 
 
-def test_the_observer_config_carries_the_cards_resizing():
-    """What the card says about cutting and resizing a camera reaches the observer as it is."""
+def test_the_observer_config_carries_how_the_card_wants_images_made():
+    """What the card says of a camera's images reaches the observer as it is."""
 
     class Outputs:
         def __init__(self):
@@ -240,12 +240,14 @@ def test_the_observer_config_carries_the_cards_resizing():
     reply["card"]["observation"]["images"] = {
         "cameras": ["camera_head_left", "camera_ceiling"],
         "history_dt_ns": [0],
-        "resize": {
+        "prepare": {
             "camera_head_left": {
                 "source": [1280, 720],
                 "crop": [32, 18, 1248, 702],
                 "size": [320, 224],
                 "interpolation": "linear",
+                "encoding": "jpeg",
+                "jpeg_quality": 90,
             }
         },
     }
@@ -254,13 +256,15 @@ def test_the_observer_config_carries_the_cards_resizing():
     bridge._send_observer_config(node, card, "attempt")
     ((name, value, metadata),) = node.sent
     assert name == "observer_config" and metadata["episode_attempt_id"] == "attempt"
-    assert value.to_pylist()[0]["resize"] == [
+    assert value.to_pylist()[0]["prepare"] == [
         {
             "camera": "camera_head_left",
             "source": [1280, 720],
             "crop": [32, 18, 1248, 702],
             "size": [320, 224],
             "interpolation": "linear",
+            "encoding": "jpeg",
+            "jpeg_quality": 90,
         }
     ]
 

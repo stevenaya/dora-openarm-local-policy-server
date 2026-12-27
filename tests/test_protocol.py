@@ -40,30 +40,41 @@ HEAD = {
     "crop": [23, 0, 1257, 720],
     "size": [384, 224],
     "interpolation": "area",
+    "encoding": "rgb8",
+    "jpeg_quality": None,
 }
 
 
-def test_card_says_how_each_camera_is_resized():
-    """The node passes on, unchanged, how the model wants a camera cut and resized."""
+def test_card_says_how_each_cameras_images_are_made():
+    """The node passes on, unchanged, how the model wants a camera's images made."""
+    jpeg_only = {
+        **dict.fromkeys(HEAD),
+        "interpolation": "area",
+        "encoding": "jpeg",
+        "jpeg_quality": 90,
+    }
     reply = card_with(
         ("observation", "images"),
         {
             "cameras": ["camera_head_left", "camera_ceiling"],
             "history_dt_ns": [0],
-            "resize": {"camera_head_left": HEAD},
+            "prepare": {"camera_head_left": HEAD, "camera_ceiling": jpeg_only},
         },
     )
     card = protocol.parse_handshake(reply).card
-    assert card.resize == {"camera_head_left": HEAD}
+    assert card.prepare == {"camera_head_left": HEAD, "camera_ceiling": jpeg_only}
     images = {"cameras": ["camera_head_left"], "history_dt_ns": [0]}
     for item, message in (
         ({**HEAD, "crop": [0, 0, 1281, 720]}, "within the source"),
         ({**HEAD, "interpolation": "cubic"}, "interpolation"),
         ({**HEAD, "size": [384.0, 224]}, "integers"),
+        ({**HEAD, "source": None}, "crop needs source"),
+        ({**HEAD, "encoding": "png"}, "encoding must be one of"),
+        ({**HEAD, "jpeg_quality": 90}, "for jpeg only"),
         ({key: value for key, value in HEAD.items() if key != "source"}, "exactly"),
     ):
         bad = card_with(
-            ("observation", "images"), {**images, "resize": {"camera_head_left": item}}
+            ("observation", "images"), {**images, "prepare": {"camera_head_left": item}}
         )
         with pytest.raises(RuntimeError, match=message):
             protocol.parse_handshake(bad)
@@ -110,7 +121,7 @@ def test_handshake_rejections():
         (("observation", "images", "history_dt_ns"), [0, -100, 0], "end at 0"),
         (("observation", "state", "parts"), [{"name": "right"}], "state.parts"),
         (
-            ("observation", "images", "resize"),
+            ("observation", "images", "prepare"),
             {"camera_ceiling": HEAD},
             "does not read",
         ),

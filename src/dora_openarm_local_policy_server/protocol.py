@@ -22,8 +22,8 @@ class Card:
     # What the model reads.
     cameras: tuple | None = None  # None: every camera
     image_history_dt_ns: tuple = (0,)
-    # Camera -> {source, crop, size, interpolation}: how the observer prepares its images.
-    resize: dict = field(default_factory=dict)
+    # Camera -> how the observer makes its images, the fields of PREPARE.
+    prepare: dict = field(default_factory=dict)
     state_fields: tuple = ("qpos",)
     state_history_dt_ns: tuple = (0,)
     state_parts: tuple = (("right", 8), ("left", 8))
@@ -90,8 +90,11 @@ def _parts(name, values):
     return parts
 
 
-# OpenCV resize algorithms the observer applies.
+# What the card says of a camera's images; None leaves a step out.
+PREPARE = ("source", "crop", "size", "interpolation", "encoding", "jpeg_quality")
+# OpenCV resize algorithms the observer applies, and what it can send.
 INTERPOLATIONS = ("area", "linear")
+ENCODINGS = ("rgb8", "jpeg")
 
 
 def _ints(name, values, count):
@@ -104,50 +107,51 @@ def _ints(name, values, count):
     return values
 
 
-def _resize(raw, cameras):
-    """Read ``observation.images.resize``: camera -> how its images are cut and resized."""
-    if raw is None:
-        return {}
+def _prepare(raw, cameras):
+    """Read ``observation.images.prepare``: camera -> how its images are made."""
     if not isinstance(raw, dict):
         raise RuntimeError(
-            "Model card observation.images.resize must map cameras to a resize"
+            "Model card observation.images.prepare must map cameras to how their images are made"
         )
-    resize = {}
+    prepare = {}
     for camera, item in raw.items():
-        name = f"observation.images.resize.{camera}"
+        name = f"observation.images.prepare.{camera}"
         if not isinstance(camera, str) or (
             cameras is not None and camera not in cameras
         ):
             raise RuntimeError(
                 f"Model card {name}: the model does not read this camera"
             )
-        if not isinstance(item, dict) or set(item) != {
-            "source",
-            "crop",
-            "size",
-            "interpolation",
-        }:
+        if not isinstance(item, dict) or set(item) != set(PREPARE):
             raise RuntimeError(
-                f"Model card {name} must have exactly source, crop, size and interpolation"
+                f"Model card {name} must have exactly {', '.join(PREPARE)}"
             )
-        width, height = _ints(f"{name}.source", item["source"], 2)
-        x0, y0, x1, y1 = _ints(f"{name}.crop", item["crop"], 4)
-        size = _ints(f"{name}.size", item["size"], 2)
-        if width < 1 or height < 1 or min(size) < 1:
-            raise RuntimeError(f"Model card {name}: source and size must be positive")
-        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
-            raise RuntimeError(f"Model card {name}.crop must lie within the source")
-        if item["interpolation"] not in INTERPOLATIONS:
+        source, crop = item["source"], item["crop"]
+        for key in ("source", "size"):
+            if item[key] is not None and min(_ints(f"{name}.{key}", item[key], 2)) < 1:
+                raise RuntimeError(f"Model card {name}.{key} must be positive")
+        if crop is not None:
+            if source is None:
+                raise RuntimeError(f"Model card {name}.crop needs source")
+            (width, height), (x0, y0, x1, y1) = source, _ints(f"{name}.crop", crop, 4)
+            if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+                raise RuntimeError(f"Model card {name}.crop must lie within the source")
+        for key, known in (("interpolation", INTERPOLATIONS), ("encoding", ENCODINGS)):
+            if item[key] not in known:
+                raise RuntimeError(
+                    f"Model card {name}.{key} must be one of {list(known)}"
+                )
+        quality = item["jpeg_quality"]
+        if quality is not None and (
+            item["encoding"] != "jpeg"
+            or type(quality) is not int
+            or not 0 <= quality <= 100
+        ):
             raise RuntimeError(
-                f"Model card {name}.interpolation must be one of {list(INTERPOLATIONS)}"
+                f"Model card {name}.jpeg_quality must be 0 to 100, for jpeg only"
             )
-        resize[camera] = {
-            "source": list(item["source"]),
-            "crop": list(item["crop"]),
-            "size": list(size),
-            "interpolation": item["interpolation"],
-        }
-    return resize
+        prepare[camera] = {key: item[key] for key in PREPARE}
+    return prepare
 
 
 def parse_card(raw):
@@ -211,7 +215,7 @@ def parse_card(raw):
         image_history_dt_ns=_history(
             "observation.images.history_dt_ns", images.get("history_dt_ns")
         ),
-        resize=_resize(images.get("resize"), cameras),
+        prepare=_prepare(images.get("prepare"), cameras),
         state_fields=state_fields,
         state_history_dt_ns=_history(
             "observation.state.history_dt_ns", state.get("history_dt_ns")
