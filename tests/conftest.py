@@ -26,15 +26,17 @@ def make_observation(
     state_dt_ns=(0,),
     image_dt_ns=(0,),
     cameras=None,
+    files=None,
     prompt="task",
     observation_id=1,
 ):
     """One observation as the observer sends it: a row holding an image and a state table.
 
     State row ``r`` has ``qpos`` = ``value + r`` on all 16 joints and ``qvel``
-    its negative. ``cameras`` maps a name to uint8 ``[rows, height, width, 3]``.
+    its negative. ``cameras`` maps a name to uint8 ``[rows, height, width, 3]``,
+    ``files`` a camera sent as JPEG to its file for each row.
     """
-    cameras = cameras or {}
+    cameras, files = cameras or {}, files or {}
     image_times = [timestamp + dt for dt in image_dt_ns]
     arrays, names = [_times(image_times)], ["timestamp_ns"]
     for name, pixels in cameras.items():
@@ -42,11 +44,14 @@ def make_observation(
             pa.FixedShapeTensorArray.from_numpy_ndarray(np.ascontiguousarray(pixels))
         )
         names.append(name)
-    if cameras:
+    for name, rows in files.items():
+        arrays.append(pa.array(rows, type=pa.binary()))
+        names.append(name)
+    if cameras or files:
         arrays.append(
             pa.StructArray.from_arrays(
-                [_times([when - 5 * MS for when in image_times]) for _ in cameras],
-                list(cameras),
+                [_times([when - 5 * MS for when in image_times]) for _ in names[1:]],
+                names[1:],
             )
         )
         names.append("source_timestamp_ns")

@@ -11,6 +11,9 @@ import pyarrow as pa
 
 SHM_RING_TRANSPORT = "shm_ring_v1"
 _ALIGNMENT = 64
+# Room a slot has for each JPEG file, whose size changes from one to the next.
+# Only the memory written to is taken.
+_FILE_ROOM = 8 << 20
 
 
 class ShmRingCapacityError(RuntimeError):
@@ -22,7 +25,9 @@ class ShmWriteResult:
     """One observation copied into a ring slot, described for the wire."""
 
     store: dict  # where the bytes are: the ring file and this observation's slot
-    images: dict  # {camera: {dtype, shape, offset within the slot}}
+    # {camera: {dtype, shape, offset within the slot}}, or, for JPEG files, one
+    # per row, {camera: {encoding, files: [[offset, size], ...]}}
+    images: dict
     state: dict  # the same for every state field the model reads
     image_timestamps_ns: list  # the time every image row asks for
     state_timestamps_ns: list  # the time every state row asks for
@@ -56,7 +61,13 @@ def _source_times(rows):
 
 
 def _image(column, name):
-    """View one camera column as uint8 [rows, height, width, 3] without a copy."""
+    """View one camera column without a copy.
+
+    Pixels are one uint8 array [rows, height, width, 3], JPEG images a list of
+    each row's bytes.
+    """
+    if column.type == pa.binary():
+        return [np.frombuffer(row.as_buffer(), dtype=np.uint8) for row in column]
     if not isinstance(column.type, pa.FixedShapeTensorType):
         raise ValueError(
             f"Observation camera {name!r} arrived without its shape: it must be a "
@@ -176,20 +187,32 @@ class SharedMemoryRingWriter:
         ``state_fields``.
         """
         cameras, state, images, states = _observation_arrays(observation, state_fields)
-        arrays = {**cameras, **state}
-        layout = {}
+        placed = []  # Each array with its offset in the slot.
         payload_size = 0
-        for name, array in arrays.items():
+
+        def place(array):
+            nonlocal payload_size
             offset = _align(payload_size)
-            layout[name] = {
-                "dtype": array.dtype.str,
-                "shape": list(array.shape),
-                "offset": offset,
-            }
+            placed.append((offset, array))
             payload_size = offset + array.nbytes
+            return offset
+
+        layout = {}
+        file_count = 0
+        for name, item in {**cameras, **state}.items():
+            if isinstance(item, list):
+                file_count += len(item)
+                files = [[place(file), file.nbytes] for file in item]
+                layout[name] = {"encoding": "jpeg", "files": files}
+            else:
+                layout[name] = {
+                    "dtype": item.dtype.str,
+                    "shape": list(item.shape),
+                    "offset": place(item),
+                }
 
         if self.mapping is None:
-            self._initialize(payload_size)
+            self._initialize(payload_size + file_count * _FILE_ROOM)
         if payload_size > self.slot_size:
             raise ShmRingCapacityError(
                 f"Observation payload grew from slot size {self.slot_size} "
@@ -198,14 +221,12 @@ class SharedMemoryRingWriter:
 
         slot = self._reserve_slot(protected_resources)
         slot_base = slot * self.slot_size
-        for name, array in arrays.items():
-            field = layout[name]
-            source = np.asarray(array)
+        for offset, source in placed:
             target = np.ndarray(
                 source.shape,
                 dtype=source.dtype,
                 buffer=self.mapping,
-                offset=slot_base + field["offset"],
+                offset=slot_base + offset,
             )
             np.copyto(target, source, casting="no")
 

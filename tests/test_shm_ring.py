@@ -104,6 +104,30 @@ def test_images_and_asked_state_fields_are_described_and_live_slots_protected(tm
         writer.close()
 
 
+def test_jpeg_images_are_described_file_by_file_and_may_grow(tmp_path):
+    """Each row's file lies where the description says, beside a camera sent as pixels."""
+    writer = SharedMemoryRingWriter(tmp_path)
+    try:
+        for files in ([b"first", b"the second file"], [b"x" * 200_000, b"y" * 300_000]):
+            written = writer.write(
+                observation(files={"camera_head_left": files}), ("qpos",)
+            )
+            item = written.images["camera_head_left"]
+            assert set(item) == {"encoding", "files"} and item["encoding"] == "jpeg"
+            with writer.payload(written.store) as payload:
+                assert [
+                    bytes(payload[offset : offset + size])
+                    for offset, size in item["files"]
+                ] == files
+            np.testing.assert_array_equal(
+                read(written, written.images, "camera_wrist_right"),
+                pixels(2, seed=100),
+            )
+            assert read(written, written.state, "qpos").shape == (3, 16)
+    finally:
+        writer.close()
+
+
 def test_several_state_fields_each_add_their_own_bytes(tmp_path):
     """A model that reads more of the state gets each field as its own array."""
     one = SharedMemoryRingWriter(tmp_path)

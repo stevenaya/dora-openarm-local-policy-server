@@ -72,10 +72,11 @@ moment is not cancelled; its reply is discarded when it comes
 ### 1.2 `observation` input
 
 Each observation is one row with two tables,
-`images` (`timestamp_ns`, one fixed-shape tensor column per camera,
-`source_timestamp_ns`) and `states` (`timestamp_ns`, `state` with the arm's
-fields, `source_timestamp_ns`), each with its own history. The node copies every
-camera sent and the state fields the card lists into one ring slot.
+`images` (`timestamp_ns`, one column per camera, `source_timestamp_ns`) and
+`states` (`timestamp_ns`, `state` with the arm's fields, `source_timestamp_ns`),
+each with its own history. A camera's column is a fixed-shape tensor of pixels,
+or binary, one JPEG file per row. The node copies every camera sent and the state
+fields the card lists into one ring slot.
 
 Metadata the node reads:
 
@@ -133,11 +134,11 @@ The observer sends nothing until it has the node's `observer_config`: one Arrow
 row `{cameras: list<string> | null, image_history_dt_ns, state_history_dt_ns, prepare}`
 taken from the card. `prepare` lists, for each camera the card's
 `observation.images.prepare` names, `{camera, source, crop, size, interpolation,
-encoding, jpeg_quality}` as the card gives them; the observer makes that camera's images so
-before it sends them. The node publishes it at every Start, with that Start's `episode_attempt_id`
-in the metadata; the observer sends observations only while the config it holds
-is the one for its last Start, so each episode's observations are what that
-episode's model reads.
+encoding, jpeg_quality}` as the card gives them: how that camera's images are
+made before they are sent here. The node publishes it at every Start, with that
+Start's `episode_attempt_id` in the metadata; the observer sends observations
+only while the config it holds is the one for its last Start, so each episode's
+observations are what that episode's model reads.
 
 ### 1.6 `status` output
 
@@ -221,10 +222,13 @@ map with exactly three keys:
 
 Actions, in a reply and in a `prior`, are always such arrays: float32
 `[rows, width]`. The observation's images and state are large and never packed
-into the message: each is described by `{dtype, shape, offset}`. With `socket`
-they stay in shared memory and `obs.store` names the ring slot the offsets count
-from; with `url` there is no `obs.store`, and the offsets count from the bytes
-that follow the message in the request body.
+into the message: each is described by `{dtype, shape, offset}`, and a camera the
+card asks for as JPEG by `{"encoding": "jpeg", "files": [[offset, size], ...]}`,
+one file per image row. The node passes the files on as they came; the model
+decodes them. With `socket` images and state stay in shared memory and
+`obs.store` names the ring slot the offsets count from; with `url` there is no
+`obs.store`, and the offsets count from the bytes that follow the message in the
+request body.
 
 ### The two ways
 
@@ -244,7 +248,8 @@ as `Authorization: Bearer …`. An `https` certificate is checked against the
 system's, or against those in `ca_file` when it is set, and has to name the host
 in `url`. `http` is not encrypted: the node resolves the host before it connects
 and sends nothing to an address outside this machine and the local network.
-Images are sent as they are, uncompressed. One service answers one robot.
+Images are sent uncompressed unless the card asks for JPEG (`prepare`). One
+service answers one robot.
 
 Over the socket the node sends `{"ping": true}`, over HTTP a `GET`, and waits for
 
@@ -289,8 +294,9 @@ whoever records the run. The node itself writes no file.
   source pixels, needs `source`) is cut out and resized to `size` (width,
   height) with OpenCV's `INTER_AREA` (`"area"`) or `INTER_LINEAR` (`"linear"`);
   `encoding` is `"rgb8"`, the pixels, or `"jpeg"`, of `jpeg_quality` 0 to 100
-  (null: OpenCV's 95). The node does not carry JPEG images to a model yet. A
-  camera not named arrives as captured, in RGB.
+  (null: OpenCV's 95). JPEG is for a model reached over a network: it saves
+  bytes, and costs its encoding and the model's decoding. A camera not named
+  arrives as captured, in RGB.
 - `observation.state.fields`: the state fields the model reads, by the arm's own
   names (`qpos`, `qvel`, …). `parts` says what a state vector is made of; the
   node checks it, and `action.parts`, against what the observation reports.
@@ -533,7 +539,8 @@ message, `write_flush` the sending (over HTTP that includes the arrays' bytes),
 The slot count comes from the handshake. Pending, in-flight and model-retained
 slots are protected; a slot is reused only after its sequence was listed in
 `released`. Sequence numbers count writes. Payload capacity is fixed by the
-first observation.
+first observation, with room for 8 MiB more for each JPEG file in it, since files
+change size; only the memory written to is taken.
 
 ## 8. Recording
 
