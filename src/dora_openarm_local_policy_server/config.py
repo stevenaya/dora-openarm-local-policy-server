@@ -26,7 +26,8 @@ class Config(NodeSettings):
     ca_file: FilePath | None = None
     # ``url`` only: a file holding the access token the model asks for.
     token_file: FilePath | None = None
-    start_timeout_sec: float = Field(600.0, gt=0)
+    # How long to wait for the model to become ready; null waits as long as it takes.
+    start_timeout_sec: float | None = Field(None, gt=0)
     # ``url`` only: a request not answered within this is given up; the arm
     # goes on with what it has.
     request_timeout_sec: float = Field(10.0, gt=0)

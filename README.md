@@ -86,7 +86,7 @@ nodes:
 | `url` | one of the two | `http://` or `https://` address of a model on another machine |
 | `token_file` | null | `url` only: file with the access token the model asks for |
 | `ca_file` | null | `https` only: PEM file with the certificates to trust in place of the system's, such as the model's self-signed one |
-| `start_timeout_sec` | 600 | how long to wait for the model to become ready |
+| `start_timeout_sec` | null | how long to wait for the model to become ready; null waits as long as it takes |
 | `request_timeout_sec` | 10 | `url` only: a request not answered within this is given up |
 | `inference_mode` | `async` | `async` or `stop-and-go` |
 | `infer_hz` | 10 | upper bound on request rate |

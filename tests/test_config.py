@@ -52,7 +52,7 @@ def test_arguments_then_variables_then_the_experiment_file(monkeypatch, tmp_path
     )
     assert (config.socket, config.url) == ("/dev/shm/x.socket", None)
     assert (config.infer_hz, config.takeover_mode) == (5.0, "immediate")
-    assert (config.playback_rate, config.start_timeout_sec) == (0.5, 600.0)
+    assert (config.playback_rate, config.start_timeout_sec) == (0.5, None)
     remote = start(
         monkeypatch, tmp_path, args=["--url", "https://model.example:8443/policy"]
     )

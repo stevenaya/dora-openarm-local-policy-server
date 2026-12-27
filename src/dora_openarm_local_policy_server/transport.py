@@ -23,6 +23,7 @@ import contextlib
 from dataclasses import dataclass
 import http.client
 import ipaddress
+import math
 import socket
 import ssl
 import time
@@ -60,15 +61,15 @@ class SocketTransport:
         self.channel = Channel(self.sock)
 
     def handshake(self, timeout, stopped):
-        """Wait for the model to listen, then ask it who it is."""
-        deadline = time.monotonic() + timeout
+        """Wait for the model to listen, then ask it who it is; no ``timeout`` waits on."""
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
         while not stopped.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
                     f"Policy startup timed out after {timeout}s: {self.path}"
                 )
-            self.sock.settimeout(remaining)
+            self.sock.settimeout(None if timeout is None else remaining)
             try:
                 self.sock.connect(self.path)
                 break
@@ -172,7 +173,7 @@ class HttpTransport:
 
     def handshake(self, timeout, stopped):
         """Ask until the service answers; a refusal other than "not yet" ends the wait."""
-        deadline = time.monotonic() + timeout
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
         last = "no answer"  # what the latest attempt ran into
         while not stopped.is_set():
             remaining = deadline - time.monotonic()

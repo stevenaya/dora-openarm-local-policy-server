@@ -106,6 +106,28 @@ def statuses(node):
     ]
 
 
+def test_without_a_timeout_the_node_waits_for_a_model_that_starts_late(tmp_path):
+    """With no start timeout set, a model that listens later is still met."""
+    path = str(tmp_path / "late.sock")
+
+    def late():
+        time.sleep(0.5)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(1)
+        connection, _ = server.accept()
+        with connection:
+            serve_connection(Channel(connection), FakeModel(horizon=5))
+
+    threading.Thread(target=late, daemon=True).start()
+    transport = SocketTransport(path)
+    try:
+        handshake = transport.handshake(None, threading.Event())
+    finally:
+        transport.close()
+    assert isinstance(handshake, protocol.Handshake)
+
+
 def test_handshake_request_and_actions(monkeypatch, tmp_path):
     """Handshake, tell the observer what to send, send one request and publish timed rows."""
     model = FakeModel(horizon=5, state_history_dt_ns=(-50_000_000, 0))

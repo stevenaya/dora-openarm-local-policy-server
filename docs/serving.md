@@ -156,7 +156,7 @@ One struct per request, described in [section 8](#8-recording).
 ## 2. The loop
 
 At startup the node reads its settings, publishes `loading`, starts the reader,
-and waits for the model's handshake (at most `start_timeout_sec`). Then it
+and waits for the model's handshake (as long as it takes, or at most `start_timeout_sec`). Then it
 publishes `ready` and the request loop begins. Two threads share a small state
 under one lock.
 
@@ -256,7 +256,7 @@ Over the socket the node sends `{"ping": true}`, over HTTP a `GET`, and waits fo
 A model of protocol 4 or earlier speaks lines of JSON and cannot be read at
 all. Any other protocol number, a missing card, or `ready` other than true stops the
 node with an error status. Over HTTP the node keeps asking while the service is
-unreachable or answers 503, until `start_timeout_sec`; any other refusal (a
+unreachable or answers 503, until `start_timeout_sec` when one is set; any other refusal (a
 wrong token, for one), a certificate it does not trust or an `http` address
 outside the local network stops it at once. Once ready, the node publishes the
 `ready` status with the card as JSON text in the metadata key `model_card`, for
