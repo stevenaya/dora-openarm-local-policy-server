@@ -17,6 +17,10 @@ import numpy as np
 # A row this close before the skip boundary counts as on it.
 _SKIP_SLACK_NS = 1_000
 
+# Why nothing is asked while a plan runs.
+NO_ESTIMATE = "no delay estimate yet"
+TOO_LATE = "a new chunk could not arrive before its end"
+
 
 @dataclass
 class Takeover:
@@ -24,7 +28,7 @@ class Takeover:
 
     origin_ns: int  # the instant the rows' offsets count from
     # When the chunk is expected to take over the running plan; None when
-    # nothing says so, and for a restart chunk.
+    # nothing says so, and for a chunk asked for at rest.
     expected_ns: int | None = None
     start_ns: int | None = None  # rows before this are left out (action_skip_ms)
     plan_end_ns: int | None = None  # the running plan's last row
@@ -44,6 +48,31 @@ def next_command_ns(time_ns, period_ns):
     if not period_ns:
         return time_ns
     return -(-time_ns // period_ns) * period_ns
+
+
+def expected_takeover_ns(config, sent_ns, estimate, period_ns):
+    """When a chunk asked for at ``sent_ns`` is expected to be taken over.
+
+    The executor starts the plan on its next command after the arrival.
+    """
+    # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
+    return next_command_ns(
+        sent_ns + round(estimate + config.takeover_margin_ms * 1e6), period_ns
+    )
+
+
+def replace_plan(*, config, plan, period_ns, origin_ns, sent_ns, estimate):
+    """Place a chunk that takes a running plan's place without going on from it.
+
+    It is played from its first row on arrival. Returns the takeover and, when the
+    chunk could not come before the plan has ended, why.
+    """
+    takeover = Takeover(origin_ns=origin_ns, plan_end_ns=plan.end_ns)
+    if estimate is None:
+        return takeover, NO_ESTIMATE
+    takeover.expected_ns = expected_takeover_ns(config, sent_ns, estimate, period_ns)
+    late = takeover.expected_ns >= takeover.plan_end_ns
+    return takeover, TOO_LATE if late else None
 
 
 def follow_plan(
@@ -73,22 +102,19 @@ def follow_plan(
             config.rtc_manual_frozen_ms * 1e6
         )
     elif timed and estimate is not None:
-        # Integer arithmetic: a float cannot hold epoch nanoseconds exactly.
-        # The executor starts the plan on its next command after the arrival.
-        takeover.expected_ns = next_command_ns(
-            sent_ns + round(estimate + config.takeover_margin_ms * 1e6),
-            period_ns,
+        takeover.expected_ns = expected_takeover_ns(
+            config, sent_ns, estimate, period_ns
         )
     expected = takeover.expected_ns
     if card.wants_prior and expected is None:
         # Nothing says how much of the plan will have been executed.
-        return takeover, "no delay estimate yet"
+        return takeover, NO_ESTIMATE
     if timed:
         # A chunk taken over after the plan has ended would start from a pose
         # the arm left behind. The executor rejects it; do not compute it.
         takeover.plan_end_ns = plan.end_ns
         if expected is not None and expected >= takeover.plan_end_ns:
-            return takeover, "a new chunk could not arrive before its end"
+            return takeover, TOO_LATE
     if offsets_ns is None:
         return takeover, None  # Every reply brings its own times.
     times = [takeover.origin_ns + offset for offset in offsets_ns]
@@ -154,7 +180,7 @@ def handoff(
 
 
 def deadline_ns(takeover, first_row_ns, *, with_prior, tolerance_ms):
-    """Until when the executor may take over an aligned chunk; None for no limit.
+    """Until when the executor may take over a chunk; None for no limit.
 
     The end of the running plan: a chunk taken over after it would start from
     a pose the arm has left behind. A chunk computed from a prior is tied to

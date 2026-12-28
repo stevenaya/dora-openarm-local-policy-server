@@ -101,8 +101,8 @@ followed by the new plan; the receipt's `timestamp_ns` is where the new one
 starts. The node keeps only the newest adopted plan and reads the prior from it;
 it stitches nothing together. It takes its delay samples from the `adopted` and
 `rejected` receipts, and learns from `completed` that the plan has been played
-to its end. A receipt whose `episode_attempt_id` is not the node's current one
-is ignored.
+to its end. A receipt counts when its `episode_attempt_id` names an episode since
+the last Start: after a task change the plan of the task before still runs.
 
 When the model takes a prior, and after every restart chunk, the next request
 waits for the previous chunk's receipt (`adopted` or `rejected`). No timeout
@@ -121,7 +121,7 @@ with one `list<float32>` per action field of the card.
 | `chunk_id` | the request id |
 | `start_attempt_id` | the attempt the last Start named. It stays the same when the task changes without a Start, while `episode_attempt_id` follows the observations; the executor plays only chunks of its own last Start |
 | `action_parts`, `action_part_sizes` | the card's `action.parts`: the names and sizes the executor splits every field by |
-| `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan |
+| `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan, and a new task's first chunk while a plan runs |
 | `reset` | `true`: the chunk was not computed from the running plan (a restart) |
 | `prior_chunk_id` | the plan the prior was sampled from |
 | `episode_attempt_id` | the observation's |
@@ -337,8 +337,8 @@ the model answers. `origin_lag` is described under [Takeover](#6-takeover).
  "meta": {"episode": 3, "attempt": "…"}}
 ```
 
-- `reset`: a new episode; the model forgets what it has seen. `restart`: no
-  plan is running and this chunk will be played from its first row; never sent
+- `reset`: a new episode; the model forgets what it has seen. `restart`: this
+  chunk goes on from no plan and will be played from its first row; never sent
   with a prior. A model that keeps something from request to request (the observations
   behind `origin_lag`, a cache of its last chunk) starts again from this one.
 - `obs.t_ns` is the observation time. `dt_ns` of `images` and `state` are the
@@ -427,6 +427,10 @@ named: it stays the same when the task changes without a Start. The executor
 plays only chunks of its own last Start, so a chunk asked for before a Stop and
 a new Start is never played after them, while a task change needs no Start.
 
+A task change does not stop the arm: the executor plays the plan it has until a
+chunk of the new task takes its place. The node therefore keeps following that
+plan; only a Start forgets it.
+
 ## 6. Takeover
 
 Row `i` of a chunk belongs at `origin + offset i / playback_rate`, where the
@@ -441,7 +445,7 @@ before the model was asked.
 
 **No plan running.** The node keeps one fact about the executor: whether a plan
 is running or execution has finished, and since when. Execution has finished
-before the episode's first plan and from the time a `completed` receipt reports
+before the first plan after a Start and from the time a `completed` receipt reports
 the newest plan played to its end; an `adopted` receipt means a plan is running.
 `completed` says the last command is out, not that the arm has settled.
 
@@ -451,8 +455,11 @@ the newest plan played to its end; an `adopted` receipt means a plan is running.
   `observation_delay_ms`) later than the plan finished; earlier ones are
   passed over. When the reply gives `policy_now_ns`, that time has to be after
   the plan finished as well, otherwise the chunk is not executed and the next
-  observation restarts again. This is the first chunk of an episode, the chunk
+  observation restarts again. This is the first chunk after a Start, the chunk
   after a plan that ran out, and every chunk in stop-and-go.
+- While the plan of the task before is running, asynchronous inference asks for
+  the new task's first chunk as a restart as well, if it can come before the
+  plan ends. The executor blends it in from the last command.
 - While a plan is running, stop-and-go asks nothing, and asynchronous inference
   asks for chunks that take over the plan as described below — or asks nothing
   and waits for the plan to end.
@@ -488,8 +495,9 @@ takes a prior:
    left behind. For a model with a prior it is in addition no later than
    `max(expected takeover, first handed-over row) + rtc_takeover_tolerance_ms`,
    because the rows after the frozen ones are not tied to the old plan.
-   `rtc_takeover_tolerance_ms: null` removes this second limit. An immediate
-   chunk has no deadline.
+   `rtc_takeover_tolerance_ms: null` removes this second limit. A new task's
+   first chunk has the end of the running plan as its deadline as well. Any
+   other immediate chunk has none.
 
 **When nothing is asked.** For an observation taken while a plan runs, the node
 sends no request when
@@ -524,7 +532,8 @@ What the executor is sent, by setting:
 | `async` | `immediate` | yes | row times from 0, `prior_chunk_id` |
 | `stop-and-go` | any | any | row times from 0, `reset: true` |
 
-A restart chunk is of the last kind whatever the settings.
+A restart chunk is of the last kind whatever the settings, with a deadline when it
+takes the place of the plan of the task before.
 
 ## 7. Shared-memory ring
 
@@ -577,7 +586,7 @@ is null.
 | | `sent_ns` | int64 | when the node sent the request; null on a wait row |
 | | `received_ns` | int64 | when the node had the reply |
 | | `delay_estimate_ns` | float64 | the estimate used for this request |
-| | `expected_takeover_ns` | int64 | null for a restart, and when no takeover was expected |
+| | `expected_takeover_ns` | int64 | null for a chunk asked for at rest, and when no takeover was expected |
 | | `policy` | `{input_read_ms, predict_ms, total_ms}` | the reply's `debug.timing` |
 | `decision` | `restart` | bool | the request was a restart |
 | | `no_request_reason` | string | set on a wait row only |

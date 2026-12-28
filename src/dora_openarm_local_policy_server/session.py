@@ -93,6 +93,8 @@ class Session:
         self.record_type = record.record_type(card)
         # The attempt of the last observation; another one is a new episode.
         self.attempt_id = None
+        # The attempt of the last Start; after another one no plan is running.
+        self.start_attempt_id = None
         self.reset_pending = True
         self.chunk_index = 0
         self.delay = timing.DelayEstimate()
@@ -175,54 +177,79 @@ class Session:
                     f"but the observation's state is made of {list(parts)}"
                 )
 
-    def prepare(self, metadata, written, received_ns=None, params=None):
+    def prepare(
+        self,
+        metadata,
+        written,
+        received_ns=None,
+        params=None,
+        start_attempt_id=None,
+    ):
         """Decide reset, restart, takeover and prior for one observation; no model or image work.
 
         ``written`` describes the observation as the ring writer stored it;
-        ``params`` are the model parameters set for the episode.
+        ``params`` are the model parameters set for the episode, and
+        ``start_attempt_id`` is the attempt the last Start named.
         Returns None when nothing is asked of the model for this observation:
         while a plan is running that is the case in stop-and-go, and when no
         chunk could take over in time. Once the executor reports the plan
         completed, the first observation taken after that starts afresh.
         """
+        if start_attempt_id != self.start_attempt_id:
+            self.start_attempt_id = start_attempt_id
+            self.plan.clear()
+            self.rest_ns = 0
+            self._awaiting_receipt.clear()
         attempt_id = metadata["episode_attempt_id"]
         if attempt_id != self.attempt_id:
-            # A new episode: nothing before it relates to what follows.
+            # A new episode: the model forgets what it has seen. The executor does
+            # not: without a Start it plays the plan it has to its end.
             self.attempt_id = attempt_id
             self.reset_pending = True
-            self.plan.clear()
             self.observations.clear()
-            self.rest_ns, self.wait_reason, self._unasked = 0, None, None
-            self._awaiting_receipt.clear()
+            self.wait_reason, self._unasked = None, None
         self._check_parts(metadata)
         observation_ns = int(metadata["reference_timestamp_ns"])
         observation = record.observation(written, observation_ns)
 
         sent_ns = self.clock()
         estimate = self.delay.value_ns
-        restart = self.rest_ns is not None
-        if restart:
+        restart, why = self.rest_ns is not None or self.reset_pending, None
+        if self.rest_ns is not None:
             # No plan is running. The arm gets a chunk played from its first row on
             # arrival, from an observation taken after the plan had ended.
             if observation_ns - self.delay_ns <= self.rest_ns:
                 return None
             takeover = Takeover(origin_ns=observation_ns - self.delay_ns)
-            self.observations.clear()
         elif self.stop_and_go:
             return None  # Every chunk is played to its end.
+        elif self.reset_pending:
+            # The plan of the task before is running: the new chunk does not go on
+            # from it, but it has to come before the arm has left this observation
+            # behind.
+            takeover, why = placing.replace_plan(
+                config=self.config,
+                plan=self.plan,
+                period_ns=self.period_ns,
+                origin_ns=observation_ns - self.delay_ns,
+                sent_ns=sent_ns,
+                estimate=estimate,
+            )
         else:
             # A plan is running: the new chunk goes on from it, or nothing is asked.
             takeover, why = self._follow_plan(observation_ns, sent_ns, estimate)
-            if why is not None:
-                self._wait(
-                    why,
-                    metadata,
-                    observation,
-                    received_ns,
-                    estimate,
-                    takeover.expected_ns,
-                )
-                return None
+        if why is not None:
+            self._wait(
+                why,
+                metadata,
+                observation,
+                received_ns,
+                estimate,
+                takeover.expected_ns,
+            )
+            return None
+        if restart:
+            self.observations.clear()
         wire_prior = prior = None
         if takeover.sampled is not None:
             covered, values = takeover.sampled
@@ -329,7 +356,7 @@ class Session:
         discard = None
         if actions is None:
             discard = "the reply has no actions"
-        elif context.restart:
+        elif context.restart and context.rest_ns is not None:
             # No plan was running when this chunk was asked for: it has to come from what
             # the model saw after the previous plan had ended.
             seen = context.observation_ns if policy_now is None else policy_now
@@ -369,8 +396,7 @@ class Session:
             # Which values of a row are which arm's: the executor splits by it.
             metadata["action_parts"] = [name for name, _ in self.card.action_parts]
             metadata["action_part_sizes"] = [size for _, size in self.card.action_parts]
-            if context.mode == "aligned":
-                # Only rows with a time of their own can be too late for it.
+            if context.mode == "aligned" or context.restart:
                 deadline = placing.deadline_ns(
                     takeover,
                     row_times[0],

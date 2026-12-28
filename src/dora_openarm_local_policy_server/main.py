@@ -111,6 +111,9 @@ class _Shared:
     # The attempt the last Start named. It stays while the task changes without
     # a Start: every chunk tells the executor under which Start it was asked for.
     start_attempt_id: str | None = None
+    # Every attempt served since then. The executor goes on with the plan of an
+    # earlier one when the task changes, so its receipts still count.
+    attempts: set = field(default_factory=set)
     # The model parameters Start set for the episode; every request carries them.
     params: dict = field(default_factory=dict)
     latest: _PreparedRequest | None = None  # the newest observation not yet asked about
@@ -140,12 +143,6 @@ def _start_params(metadata):
 
 def _format_ms(value):
     return "NA" if value is None else f"{value:.2f}ms"
-
-
-def _reset_execution(shared):
-    """Forget the previous attempt's receipts and the chunk the executor owes an answer to."""
-    shared.unanswered_chunk = None
-    shared.receipts = []
 
 
 def read_receipt(value):
@@ -184,7 +181,7 @@ def _accept_receipt(shared, event):
     named in ``unanswered_chunk``.
     """
     attempt = event["metadata"].get("episode_attempt_id")
-    if not shared.active or attempt != shared.attempt_id:
+    if not shared.active or attempt not in shared.attempts:
         return
     receipt = read_receipt(event["value"])
     if not receipt:
@@ -194,12 +191,20 @@ def _accept_receipt(shared, event):
         shared.unanswered_chunk = None
 
 
-def _turn_to(shared, reader, attempt_id):
-    """Serve another attempt (None: none): nothing of the previous one is asked or answered."""
+def _begin_episode(shared, reader, attempt_id):
+    """Serve another attempt: nothing of the previous one is asked or answered."""
     shared.attempt_id = attempt_id
+    shared.attempts.add(attempt_id)
     shared.latest = None
-    _reset_execution(shared)
     reader.previous_observation_id = None
+
+
+def _turn_to(shared, reader, attempt_id):
+    """Serve another Start's attempt (None: none); the executor has dropped every plan."""
+    shared.attempts.clear()
+    shared.receipts = []
+    shared.unanswered_chunk = None
+    _begin_episode(shared, reader, attempt_id)
 
 
 def _note_observation_id(observation, reader):
@@ -435,7 +440,7 @@ def _main_dora(transport, *, config, shm_writer):
                             # attempt an episode begins with.
                             continue
                         # The task changed without a Start: a new episode.
-                        _turn_to(shared, reading, attempt)
+                        _begin_episode(shared, reading, attempt)
                     _note_observation_id(event["value"], reading)
                     latest = shared.latest
                     protected = {
@@ -564,12 +569,16 @@ def _run_requests(node, transport, cond, shared, stopped, session):
                 # The model says when it is done with the slot.
                 shared.retained_resources[sequence] = resource
             receipts, shared.receipts = shared.receipts, []
-            params = shared.params
+            params, start_attempt_id = shared.params, shared.start_attempt_id
         wait_done_ns = time.perf_counter_ns()
 
         session.observe_receipts(receipts)
         context = session.prepare(
-            prepared.metadata, prepared.written, prepared.received_ns, params
+            prepared.metadata,
+            prepared.written,
+            prepared.received_ns,
+            params,
+            start_attempt_id,
         )
         if context is None:
             # Nothing is asked of the model for this observation; wait for the next one.

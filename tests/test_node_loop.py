@@ -375,6 +375,25 @@ class AttemptsNode(Node):
             }
         )
 
+    def answer(self, receipt, attempt):
+        """Queue the executor's receipt of a chunk that was asked for in ``attempt``."""
+        self.events.put(
+            {
+                "type": "INPUT",
+                "id": "receipt",
+                "value": receipt_message(receipt),
+                "metadata": {"episode_attempt_id": attempt},
+            }
+        )
+
+    def refuse(self, metadata):
+        """Have the executor refuse the chunk with this metadata: no plan runs."""
+        refused = {"status": "rejected", "timestamp_ns": T0}
+        self.answer(
+            {"chunk_id": metadata["chunk_id"], **refused},
+            metadata["episode_attempt_id"],
+        )
+
     def send_output(self, name, values, metadata):
         """Record the output and queue what the scenario does next."""
         self.outputs.append((name, values, metadata))
@@ -383,6 +402,8 @@ class AttemptsNode(Node):
             self.put("command", "start", "a")
             self.put("observation", T0, "old")  # still on its way when Start came
             self.put("observation", T0 + 10, "a")
+        elif name == "actions":
+            self.refuse(metadata)
         elif name == "record" and len(records) == 1:
             self.put("observation", T0 + 20, "b")  # the task changed, without a Start
         elif name == "record" or (name == "status" and values[0].as_py() == "error"):
@@ -413,6 +434,50 @@ def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
         for name, _, metadata in node.outputs
         if name == "actions"
     ] == [("a", "a"), ("b", "a")]
+
+
+class ChangedInMotion(AttemptsNode):
+    """Change the task while the chunk of the first one runs; report its end only after that."""
+
+    def send_output(self, name, values, metadata):
+        """Record the output and queue the executor's receipts and the observations."""
+        self.outputs.append((name, values, metadata))
+        asked = [output for output in self.outputs if output[0] == "record"]
+        if name == "status" and values[0].as_py() == "ready":
+            self.put("command", "start", "first")
+            self.put("observation", T0 + 10, "first")
+        elif name == "actions" and metadata["episode_attempt_id"] == "first":
+            chunk_id = metadata["chunk_id"]
+            self.answer(receipt_for(chunk_id, T0 + 20, [[1.0] * 16] * 5), "first")
+            self.put("observation", T0 + 30, "second")
+            self.answer(
+                {"chunk_id": chunk_id, "status": "completed", "timestamp_ns": T0 + 60},
+                "first",
+            )
+            self.put("observation", T0 + 50, "second")  # from before the plan ended
+            self.put("observation", T0 + 70, "second")
+        elif len(asked) == 2 or (name == "status" and values[0].as_py() == "error"):
+            self.events.put({"type": "STOP"})
+
+
+def test_the_old_tasks_plan_is_followed_to_its_end_after_a_task_change(
+    monkeypatch, tmp_path
+):
+    """Its receipts name the episode it was asked for in; the new task is asked for from rest."""
+    model = FakeModel(horizon=3)
+    _, error = run(
+        monkeypatch,
+        tmp_path,
+        lambda io: serve_connection(io, model),
+        node=ChangedInMotion(),
+        inference_mode="stop-and-go",
+        infer_hz=1000,
+    )
+    assert error is None
+    first, second = model.requests
+    assert first["meta"]["attempt"] == "first" and first["obs"]["t_ns"] == T0 + 10
+    assert second["meta"]["attempt"] == "second" and second["obs"]["t_ns"] == T0 + 70
+    assert second["reset"] is True and second["restart"] is True
 
 
 class ResumedNode(AttemptsNode):
