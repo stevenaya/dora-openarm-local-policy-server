@@ -53,6 +53,9 @@ reached over a Unix socket or HTTP(S); it only predicts.
 - **Stop-and-go.** With `inference_mode: stop-and-go` every chunk is played
   from its first row on arrival, and the next request waits for the executor to
   report the previous chunk completed and then for a newer observation.
+- **Changing the task without a stop.** The new task's first chunk replaces the
+  running plan if it can come before the plan ends. Otherwise, and in
+  stop-and-go, the arm is stopped where it is and the model is asked from rest.
 - **Record.** The node writes no file. Every request is published on `record`
   for the recorder.
 

@@ -301,6 +301,43 @@ def test_a_chunk_that_cannot_be_in_time_waits_for_the_plan_to_end(ring, prior):
     assert reason == "every row of a new chunk would be frozen"
 
 
+@pytest.mark.parametrize("mode", ["async", "stop-and-go"])
+def test_a_task_change_the_model_is_too_slow_for_stops_the_arm_first(ring, mode):
+    """The running plan is replaced, once, by the pose it has now; the model is asked from rest."""
+    rig = Rig(ring, FakeModel(prior=True), inference_mode=mode)
+    first = rig.start()  # 60 ms of delay; the plan ends at +1256 ms
+    rig.now = T0 + 1200 * MS
+    assert rig.prepare(T0 + 1190 * MS, episode_attempt_id="next") is None
+    hold = rig.session.take_unasked()
+    # 285 rows of 4 ms after the plan's start.
+    assert hold["timestamps_ns"] == [0]
+    assert hold["actions"]["qpos"] == [pytest.approx([1.285] * 16)]
+    metadata = hold["metadata"]
+    # It ends the motion of the task before, so it is that attempt's.
+    assert metadata["episode_attempt_id"] == "attempt" and metadata["reset"] is True
+    assert metadata["action_part_sizes"] == [8, 8]
+    assert metadata["chunk_id"] != first.request_id
+    assert hold["record_metadata"] == {"episode_attempt_id": "next"}
+    assert "stopped first" in hold["record"]["decision"]["no_request_reason"]
+    rig.now = T0 + 1230 * MS
+    assert rig.prepare(T0 + 1220 * MS, episode_attempt_id="next") is None
+    assert rig.session.take_unasked() is None
+    rig.adopt(metadata["chunk_id"], T0 + 1204 * MS, 1.285, rows=1)
+    rig.complete(metadata["chunk_id"], T0 + 1204 * MS)
+    context, action = rig.step(T0 + 1220 * MS, episode_attempt_id="next")
+    assert context.wire["reset"] and context.wire["restart"] and context.prior is None
+    assert "takeover_deadline_ns" not in action["metadata"]
+
+
+def test_a_plan_that_is_over_needs_no_stopping(ring):
+    """Its completed receipt is still on the way: there is no pose left to hold."""
+    rig = Rig(ring)
+    rig.start()
+    rig.now = T0 + 1300 * MS
+    assert rig.prepare(T0 + 1290 * MS, episode_attempt_id="next") is None
+    assert rig.session.take_unasked()["actions"] is None
+
+
 def test_takeover_deadline_is_never_after_the_end_of_the_plan(ring):
     """A model with a prior adds its own tolerance; the end of the plan limits every chunk."""
     plan_end = T0 + 60 * MS + 299 * 4 * MS

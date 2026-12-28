@@ -20,6 +20,7 @@ _SKIP_SLACK_NS = 1_000
 # Why nothing is asked while a plan runs.
 NO_ESTIMATE = "no delay estimate yet"
 TOO_LATE = "a new chunk could not arrive before its end"
+STOPPED = "the previous task's plan is stopped first"
 
 
 @dataclass
@@ -62,17 +63,18 @@ def expected_takeover_ns(config, sent_ns, estimate, period_ns):
 
 
 def replace_plan(*, config, plan, period_ns, origin_ns, sent_ns, estimate):
-    """Place a chunk that takes a running plan's place without going on from it.
+    """Place a new task's first chunk, which does not go on from the running plan.
 
     It is played from its first row on arrival. Returns the takeover and, when the
-    chunk could not come before the plan has ended, why.
+    plan has to be stopped before the model is asked, why: in stop-and-go, and
+    when the chunk is not known to come before the plan ends.
     """
     takeover = Takeover(origin_ns=origin_ns, plan_end_ns=plan.end_ns)
-    if estimate is None:
-        return takeover, NO_ESTIMATE
+    if config.inference_mode == "stop-and-go" or estimate is None:
+        return takeover, STOPPED
     takeover.expected_ns = expected_takeover_ns(config, sent_ns, estimate, period_ns)
     late = takeover.expected_ns >= takeover.plan_end_ns
-    return takeover, TOO_LATE if late else None
+    return takeover, STOPPED if late else None
 
 
 def follow_plan(

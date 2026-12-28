@@ -93,6 +93,8 @@ class Session:
         self.record_type = record.record_type(card)
         # The attempt of the last observation; another one is a new episode.
         self.attempt_id = None
+        # The attempt before that: the running plan's when the task changes in motion.
+        self.previous_attempt_id = None
         # The attempt of the last Start; after another one no plan is running.
         self.start_attempt_id = None
         self.reset_pending = True
@@ -109,7 +111,7 @@ class Session:
         self.rest_ns = 0
         # Why nothing is asked while the plan runs; None when requests are being sent.
         self.wait_reason = None
-        # The record of the decision that started the wait, until the node loop takes it.
+        # What the start of the wait has to send, until the node loop takes it.
         self._unasked = None
         self._awaiting_receipt = {}
 
@@ -139,13 +141,15 @@ class Session:
     def _wait(self, why, metadata, observation, received_ns, estimate, expected):
         """Ask nothing until the running plan has ended.
 
-        The first observation of a wait is recorded with what was decided for it.
+        The first observation of a wait is recorded with what was decided for it,
+        and stops the plan when it is the previous task's.
         """
         if self.wait_reason is not None:
             return
         LOGGER.info("No request until the running plan has ended: %s", why)
         self.wait_reason = why
         self._unasked = {
+            **(self._hold() if why == placing.STOPPED else {"actions": None}),
             "record": record.wait_row(
                 observation, received_ns, estimate, expected, why
             ),
@@ -153,9 +157,36 @@ class Session:
         }
 
     def take_unasked(self):
-        """Hand over, once, the record of an observation that started a wait."""
+        """Hand over, once, what the start of a wait sends: a record, and a chunk to stop the arm."""
         unasked, self._unasked = self._unasked, None
         return unasked
+
+    def _hold(self):
+        """Return the chunk that stops the running plan: one row, where the plan has the arm now.
+
+        It ends the previous task's motion, so it goes under that attempt. There
+        is none once the plan's time is over.
+        """
+        sampled = self.plan.sample([self.clock()], self.card.action_fields)
+        if sampled is None:
+            return {"actions": None}
+        return {
+            "actions": {name: rows.tolist() for name, rows in sampled[1].items()},
+            "timestamps_ns": [0],
+            "metadata": {
+                "episode_attempt_id": self.previous_attempt_id,
+                "reset": True,
+                **self._chunk_metadata(uuid.uuid4().hex),
+            },
+        }
+
+    def _chunk_metadata(self, chunk_id):
+        """Name a chunk, and tell the executor which values of its rows are which arm's."""
+        return {
+            "chunk_id": chunk_id,
+            "action_parts": [name for name, _ in self.card.action_parts],
+            "action_part_sizes": [size for _, size in self.card.action_parts],
+        }
 
     def _check_parts(self, metadata):
         """Check that the observation and the model agree on what a state vector is made of."""
@@ -203,8 +234,8 @@ class Session:
         attempt_id = metadata["episode_attempt_id"]
         if attempt_id != self.attempt_id:
             # A new episode: the model forgets what it has seen. The executor does
-            # not: without a Start it plays the plan it has to its end.
-            self.attempt_id = attempt_id
+            # not: without a Start it goes on with the plan it has.
+            self.previous_attempt_id, self.attempt_id = self.attempt_id, attempt_id
             self.reset_pending = True
             self.observations.clear()
             self.wait_reason, self._unasked = None, None
@@ -221,12 +252,9 @@ class Session:
             if observation_ns - self.delay_ns <= self.rest_ns:
                 return None
             takeover = Takeover(origin_ns=observation_ns - self.delay_ns)
-        elif self.stop_and_go:
-            return None  # Every chunk is played to its end.
         elif self.reset_pending:
-            # The plan of the task before is running: the new chunk does not go on
-            # from it, but it has to come before the arm has left this observation
-            # behind.
+            # The previous task's plan is running. The new chunk replaces it if it
+            # comes before the plan ends; otherwise the arm is stopped first.
             takeover, why = placing.replace_plan(
                 config=self.config,
                 plan=self.plan,
@@ -235,6 +263,8 @@ class Session:
                 sent_ns=sent_ns,
                 estimate=estimate,
             )
+        elif self.stop_and_go:
+            return None  # Every chunk is played to its end.
         else:
             # A plan is running: the new chunk goes on from it, or nothing is asked.
             takeover, why = self._follow_plan(observation_ns, sent_ns, estimate)
@@ -392,10 +422,7 @@ class Session:
                 name: rows_[chosen.start : end] for name, rows_ in actions.items()
             }
             reply_record.update(window_start=chosen.start, window_rows=len(row_times))
-            metadata["chunk_id"] = context.request_id
-            # Which values of a row are which arm's: the executor splits by it.
-            metadata["action_parts"] = [name for name, _ in self.card.action_parts]
-            metadata["action_part_sizes"] = [size for _, size in self.card.action_parts]
+            metadata.update(self._chunk_metadata(context.request_id))
             if context.mode == "aligned" or context.restart:
                 deadline = placing.deadline_ns(
                     takeover,

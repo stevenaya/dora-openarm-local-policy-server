@@ -437,7 +437,7 @@ def test_the_attempt_id_says_which_episode_an_observation_belongs_to(
 
 
 class ChangedInMotion(AttemptsNode):
-    """Change the task while the chunk of the first one runs; report its end only after that."""
+    """Change the task while the chunk of the first one runs."""
 
     def send_output(self, name, values, metadata):
         """Record the output and queue the executor's receipts and the observations."""
@@ -448,24 +448,30 @@ class ChangedInMotion(AttemptsNode):
             self.put("observation", T0 + 10, "first")
         elif name == "actions" and metadata["episode_attempt_id"] == "first":
             chunk_id = metadata["chunk_id"]
-            self.answer(receipt_for(chunk_id, T0 + 20, [[1.0] * 16] * 5), "first")
-            self.put("observation", T0 + 30, "second")
-            self.answer(
-                {"chunk_id": chunk_id, "status": "completed", "timestamp_ns": T0 + 60},
-                "first",
+            if metadata["reset"] and len(values) == 1:
+                # The chunk that stops the arm, answered after one more observation.
+                self.put("observation", T0 + 50, "second")
+                self.answer(receipt_for(chunk_id, T0 + 60, [[1.0] * 16]), "first")
+                done = {"status": "completed", "timestamp_ns": T0 + 60}
+                self.answer({"chunk_id": chunk_id, **done}, "first")
+                self.put("observation", T0 + 70, "second")
+                return
+            # A plan of a minute from now: it is still running when the task changes.
+            minute = receipt_for(
+                chunk_id, time.time_ns(), [[1.0] * 16] * 61, step_ns=10**9
             )
-            self.put("observation", T0 + 50, "second")  # from before the plan ended
-            self.put("observation", T0 + 70, "second")
-        elif len(asked) == 2 or (name == "status" and values[0].as_py() == "error"):
+            self.answer(minute, "first")
+            self.put("observation", T0 + 30, "second")
+        elif len(asked) == 3 or (name == "status" and values[0].as_py() == "error"):
             self.events.put({"type": "STOP"})
 
 
-def test_the_old_tasks_plan_is_followed_to_its_end_after_a_task_change(
+def test_a_task_change_in_stop_and_go_stops_the_arm_before_the_model_is_asked(
     monkeypatch, tmp_path
 ):
-    """Its receipts name the episode it was asked for in; the new task is asked for from rest."""
+    """The stopping chunk goes out under the old attempt and the same Start; its receipt is awaited."""
     model = FakeModel(horizon=3)
-    _, error = run(
+    node, error = run(
         monkeypatch,
         tmp_path,
         lambda io: serve_connection(io, model),
@@ -478,6 +484,11 @@ def test_the_old_tasks_plan_is_followed_to_its_end_after_a_task_change(
     assert first["meta"]["attempt"] == "first" and first["obs"]["t_ns"] == T0 + 10
     assert second["meta"]["attempt"] == "second" and second["obs"]["t_ns"] == T0 + 70
     assert second["reset"] is True and second["restart"] is True
+    assert [
+        (len(values), metadata["episode_attempt_id"], metadata["start_attempt_id"])
+        for name, values, metadata in node.outputs
+        if name == "actions"
+    ] == [(3, "first", "first"), (1, "first", "first"), (3, "second", "first")]
 
 
 class ResumedNode(AttemptsNode):

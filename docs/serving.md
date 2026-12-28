@@ -102,7 +102,7 @@ starts. The node keeps only the newest adopted plan and reads the prior from it;
 it stitches nothing together. It takes its delay samples from the `adopted` and
 `rejected` receipts, and learns from `completed` that the plan has been played
 to its end. A receipt counts when its `episode_attempt_id` names an episode since
-the last Start: after a task change the plan of the task before still runs.
+the last Start: after a task change the previous task's plan still runs.
 
 When the model takes a prior, and after every restart chunk, the next request
 waits for the previous chunk's receipt (`adopted` or `rejected`). No timeout
@@ -118,7 +118,7 @@ with one `list<float32>` per action field of the card.
 
 | Metadata | Meaning |
 | --- | --- |
-| `chunk_id` | the request id |
+| `chunk_id` | the request id; a new one for the chunk that stops the arm at a task change (section 6) |
 | `start_attempt_id` | the attempt the last Start named. It stays the same when the task changes without a Start, while `episode_attempt_id` follows the observations; the executor plays only chunks of its own last Start |
 | `action_parts`, `action_part_sizes` | the card's `action.parts`: the names and sizes the executor splits every field by |
 | `takeover_deadline_ns` | reject when taken over later; every aligned chunk that follows an adopted plan, and a new task's first chunk while a plan runs |
@@ -427,9 +427,9 @@ named: it stays the same when the task changes without a Start. The executor
 plays only chunks of its own last Start, so a chunk asked for before a Stop and
 a new Start is never played after them, while a task change needs no Start.
 
-A task change does not stop the arm: the executor plays the plan it has until a
-chunk of the new task takes its place. The node therefore keeps following that
-plan; only a Start forgets it.
+After a task change the executor goes on with the plan it has. The node keeps
+following that plan, and either replaces it with the new task's first chunk or
+stops the arm first (section 6). Only a Start forgets it.
 
 ## 6. Takeover
 
@@ -457,10 +457,14 @@ the newest plan played to its end; an `adopted` receipt means a plan is running.
   the plan finished as well, otherwise the chunk is not executed and the next
   observation restarts again. This is the first chunk after a Start, the chunk
   after a plan that ran out, and every chunk in stop-and-go.
-- While the plan of the task before is running, asynchronous inference asks for
-  the new task's first chunk as a restart as well, if it can come before the
-  plan ends. The executor blends it in from the last command.
-- While a plan is running, stop-and-go asks nothing, and asynchronous inference
+- While the previous task's plan is running, the new task's first chunk is a
+  restart as well. Asynchronous inference asks for it at once if it can come
+  before the plan ends; the executor blends it in from the last command.
+  Otherwise, and always in stop-and-go, the node stops the arm first: it sends
+  one row, the pose the plan has at that moment, with `reset: true` and the
+  previous task's `episode_attempt_id`. The executor drops the rest of the plan
+  and reports `adopted` and `completed`, and the new task is asked for from rest.
+- While any other plan is running, stop-and-go asks nothing, and asynchronous inference
   asks for chunks that take over the plan as described below — or asks nothing
   and waits for the plan to end.
 
@@ -502,6 +506,9 @@ takes a prior:
 **When nothing is asked.** For an observation taken while a plan runs, the node
 sends no request when
 
+- the plan is the previous task's and the new task's first chunk may not come
+  before its end, or the inference is stop-and-go: *the previous task's plan is
+  stopped first*;
 - the model takes a prior and there is no delay estimate yet (and no
   `rtc_manual_frozen_ms`): *no delay estimate yet*;
 - the expected takeover is not before the end of the running plan: *a new chunk
@@ -533,7 +540,7 @@ What the executor is sent, by setting:
 | `stop-and-go` | any | any | row times from 0, `reset: true` |
 
 A restart chunk is of the last kind whatever the settings, with a deadline when it
-takes the place of the plan of the task before.
+takes the place of the previous task's plan.
 
 ## 7. Shared-memory ring
 

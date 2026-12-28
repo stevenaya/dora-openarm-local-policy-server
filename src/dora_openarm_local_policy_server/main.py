@@ -589,6 +589,8 @@ def _run_requests(node, transport, cond, shared, stopped, session):
                     and shared.active
                     and shared.attempt_id == prepared.attempt_id
                 ):
+                    if _send_actions(node, unasked, shared.start_attempt_id):
+                        shared.unanswered_chunk = unasked["metadata"]["chunk_id"]
                     _send_record(node, unasked, session.record_type)
                 shared.retained_resources.pop(sequence, None)
                 if shared.in_flight_resource == resource:
